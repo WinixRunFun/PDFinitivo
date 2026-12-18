@@ -477,6 +477,58 @@ impl<'r> Franja<'r> {
         true
     }
 
+    // Integrar en cada fila solo las columnas que alcanzan las aristas.
+    // Una arista aporta dy por la media de clamp(x+1-X(y),0,1).
+    // Como X es lineal, esa media se obtiene con un rectángulo y un trapecio.
+    fn pintar_bandas(&mut self, segs: &[[f32; 4]], c: [i32; 4], col: [f32; 3], alfa: f32) {
+        let capa = self.capas.last_mut().unwrap();
+        let mut lados = [[0.0f64; 4]; 8];
+        for y in c[1]..c[3] {
+            let (mut n, mut izq, mut der, mut saldo) = (0, c[2], c[0], 0.0);
+            for &[xa,ya,xb,yb] in segs {
+                let (xa,ya,xb,yb) = (xa as f64,ya as f64,xb as f64,yb as f64);
+                let a = ya.min(yb).max(y as f64);
+                let b = ya.max(yb).min(y as f64 + 1.0);
+                if b <= a { continue; }
+                let pendiente = (xb-xa)/(yb-ya);
+                let u = xa + (a-ya)*pendiente;
+                let v = xa + (b-ya)*pendiente;
+                let (l,r) = (u.min(v),u.max(v));
+                let dy = (b-a).copysign(yb-ya);
+                izq = izq.min(l.floor() as i32);
+                der = der.max(r.ceil() as i32);
+                saldo += dy;
+                lados[n] = [l,r,dy,if r>l { dy/(r-l) } else { 0.0 }];
+                n += 1;
+            }
+            // Una arista eliminada a la derecha del lienzo deja una cola
+            // constante: hay que pintarla hasta el final de la región.
+            if saldo != 0.0 { der = c[2]; }
+            let base = (y-self.y0) as usize * self.w;
+            for x in izq.max(c[0])..der.min(c[2]) {
+                let p = x as f64;
+                let mut area = 0.0;
+                for &[l,r,dy,esc] in &lados[..n] {
+                    if p >= r { area += dy; }
+                    else if p+1.0 <= l { continue; }
+                    else if p <= l && r <= p+1.0 {
+                        area += dy * (p+1.0 - 0.5*(l+r));
+                    } else {
+                        let a = l.max(p);
+                        let b = r.min(p+1.0);
+                        area += esc * ((a-l) + (b-a) * (p+1.0 - 0.5*(a+b)));
+                    }
+                }
+                let k = area.abs().min(1.0) as f32 * alfa;
+                if k <= 0.0 { continue; }
+                let d = &mut capa.px[base + x as usize];
+                let q = 1.0 - k;
+                for j in 0..3 { d[j] = col[j] * k + d[j] * q; }
+                d[3] = k + d[3] * q;
+            }
+        }
+    }
+
     fn pintar(&mut self, forma: &crate::raster::Forma, sub: Option<&[u32]>, cob: Cobertura, fuente: &Fuente, comp: &Comp) {
         if forma.segs.is_empty() {
             return;
@@ -487,6 +539,15 @@ impl<'r> Franja<'r> {
             return;
         }
         let (rw, rh) = ((c[2] - c[0]) as usize, (c[3] - c[1]) as usize);
+        if rw >= 64 && forma.segs.len() <= 8 && sub.is_none()
+            && cob == Cobertura::Area(Regla::NoNula) && comp.modo == Modo::Normal
+            && self.recortes.is_empty() && comp.mascara.is_none()
+            && forma.segs.iter().any(|e| (e[2]-e[0]).abs() >= 0.35 * rw as f32) {
+            if let Fuente::Color(col) = fuente {
+                self.pintar_bandas(&forma.segs, c, *col, comp.alfa);
+                return;
+            }
+        }
         let t0 = std::time::Instant::now();
         self.acc.preparar(c[0], c[1], rw, rh);
         self.acc.forma_parcial(forma, sub);
@@ -581,4 +642,32 @@ pub fn a_rgb8(px: &[Px]) -> Vec<u8> {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod pruebas_bandas {
+    use super::*;
+
+    #[test]
+    fn diagonal_recortada_con_y_sin_arista_derecha() {
+        let segs = [[1., 0., 81., 80.], [83., 80., 3., 0.]];
+        for n in 1..=2 {
+            let mut f = Franja::new(96, 7, 32);
+            let caja = f.caja_franja();
+            f.capas.push(Capa { px: vec![[0.; 4]; 96 * 32], caja, fondo: None });
+            f.pintar_bandas(&segs[..n], caja, [1., 0., 0.], 0.5);
+            for y in 7..39 {
+                for x in 0..96 {
+                    let k = if x == y + 1 || (n == 2 && x == y + 3) {
+                        0.25
+                    } else if x == y + 2 || (n == 1 && x > y + 1) {
+                        0.5
+                    } else {
+                        0.
+                    };
+                    assert_eq!(f.capas[0].px[(y - 7) * 96 + x], [k, 0., 0., k]);
+                }
+            }
+        }
+    }
 }

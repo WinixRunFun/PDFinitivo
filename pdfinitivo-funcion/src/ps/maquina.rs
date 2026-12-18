@@ -36,6 +36,9 @@ pub struct PlanBucle {
     /// Incremento de cada variable de inducción (fuera del cuerpo: su valor se calcula
     /// a la salida con el número de vueltas del carril).
     pub contadores: Vec<f64>,
+    /// Contadores condicionales: (variable, lo más que cambia en una vuelta). No están en el
+    /// núcleo; al hallar un ciclo se mide lo que avanzan en un periodo.
+    pub acumuladores: Vec<(usize, f64)>,
     pub brent: bool,
 }
 
@@ -455,6 +458,12 @@ unsafe fn ejecutar_bucle(k: &Tabla, pl: &PlanBucle, ins: &[u32], outs: &[(usize,
     let mut flags = vec![0u8; t.next_multiple_of(8)];
     let mut lams = vec![0i64; t];
     let nk = pl.contadores.len();
+    // Medida de los acumuladores durante un periodo: longitud (0 = no se mide), valor al
+    // empezar y vueltas que debía dar el carril.
+    let na = pl.acumuladores.len();
+    let mut medida = vec![0i64; t];
+    let mut acum0 = vec![0f64; na.max(1) * t];
+    let mut fin_real = vec![0i64; t];
     let mut cont0 = vec![0f64; nk.max(1) * t];
     let mut muertos: Vec<usize> = Vec::with_capacity(t);
     let cur = |par: usize, v: usize| (if par == 0 { v } else { nv + v }) as u32;
@@ -489,6 +498,7 @@ unsafe fn ejecutar_bucle(k: &Tabla, pl: &PlanBucle, ins: &[u32], outs: &[(usize,
                 fin[m + x] = cuenta;
                 save_it[m + x] = 0;
                 brent[m + x] = pl.brent as u8;
+                medida[m + x] = 0;
             }
             m += q;
             sig += q;
@@ -562,10 +572,32 @@ unsafe fn ejecutar_bucle(k: &Tabla, pl: &PlanBucle, ins: &[u32], outs: &[(usize,
                     let q = resto - r;
                     // Los contadores se calculan al final en forma cerrada: solo se salta
                     // si esa forma es exacta (si no, la suma repetida sería otra).
-                    if q > 0 && (0..nk).all(|ci| exacto(cont0[ci * t + j], pl.contadores[ci], fin[j])) {
-                        iter[j] += q;
+                    if q > 0
+                        && (0..nk).all(|ci| exacto(cont0[ci * t + j], pl.contadores[ci], fin[j]))
+                        && pl.acumuladores.iter().all(|&(v, kmax)| exacto(*rb.add(nxt(par, v) as usize * t + j), kmax, fin[j]))
+                    {
+                        if na == 0 {
+                            iter[j] += q;
+                        } else if q > lam {
+                            // Da un periodo más para ver cuánto suma cada acumulador.
+                            medida[j] = lam;
+                            for (ai, &(v, _)) in pl.acumuladores.iter().enumerate() {
+                                acum0[ai * t + j] = *rb.add(nxt(par, v) as usize * t + j);
+                            }
+                            fin_real[j] = fin[j];
+                            fin[j] = it + lam;
+                        }
                     }
                     brent[j] = 0;
+                } else if medida[j] != 0 && it >= fin[j] {
+                    let periodos = (fin_real[j] - it) / medida[j];
+                    for (ai, &(v, _)) in pl.acumuladores.iter().enumerate() {
+                        let x = rb.add(nxt(par, v) as usize * t + j);
+                        *x += (*x - acum0[ai * t + j]) * periodos as f64;
+                    }
+                    iter[j] += periodos * medida[j];
+                    fin[j] = fin_real[j];
+                    medida[j] = 0;
                 }
                 if iter[j] >= fin[j] {
                     for &(v, r) in outs {
@@ -602,6 +634,11 @@ unsafe fn ejecutar_bucle(k: &Tabla, pl: &PlanBucle, ins: &[u32], outs: &[(usize,
                 idx[j] = idx[u];
                 iter[j] = iter[u];
                 fin[j] = fin[u];
+                medida[j] = medida[u];
+                fin_real[j] = fin_real[u];
+                for ai in 0..na {
+                    acum0[ai * t + j] = acum0[ai * t + u];
+                }
                 save_it[j] = save_it[u];
                 brent[j] = brent[u];
             }

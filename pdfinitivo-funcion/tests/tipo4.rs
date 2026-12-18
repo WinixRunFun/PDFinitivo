@@ -598,3 +598,39 @@ fn pila_desbordada_es_error() {
     // Por debajo del límite, bien.
     assert_eq!(uno("{ 1 1 copy 2 copy 4 copy 8 copy add }"), 2.0);
 }
+
+#[test]
+fn ciclos_con_contador_condicional() {
+    // Dos `if` por vuelta: el contador solo avanza si se cumple el primero, y el segundo se
+    // ejecuta siempre (la forma del firmamento). Hay ciclos, puntos fijos y órbitas que salen.
+    let n = 30_000;
+    let paso = "1 index 90 lt { exch 3 mul 1 add 100 mod exch 1 add } if \
+                1 index 77 eq { exch pop 95 exch } if";
+    let c = repetir("0", paso, n, "");
+    let d = def(&c, 1, 2);
+    let [fc, fb, fi] = motores(&d);
+    let xs: Vec<f64> = (0..300).map(|i| i as f64 * 0.5).collect();
+    let (mut a, mut b, mut e) = (vec![0.0; 600], vec![0.0; 600], vec![0.0; 600]);
+    fc.evaluar_lote(&xs, &mut a, 300);
+    fb.evaluar_lote(&xs, &mut b, 300);
+    fi.evaluar_lote(&xs, &mut e, 300);
+    assert_eq!(a, b);
+    assert_eq!(a, e);
+    // Con incrementos distintos según el estado, y alguno negativo, por periodo.
+    let paso = "exch 3 mul 1 add 7 mod exch 1 index 2 gt { 5 add } { 1 index 1 eq { 2 sub } if } ifelse";
+    let c = repetir("0", paso, n, "");
+    let d = def(&c, 1, 2);
+    let [fc, fb, _] = motores(&d);
+    fc.evaluar_lote(&xs, &mut a, 300);
+    fb.evaluar_lote(&xs, &mut b, 300);
+    assert_eq!(a, b);
+    // El núcleo no incluye al contador.
+    assert!(fc.diagnostico().contains("1)]"), "{}", fc.diagnostico());
+    // Incremento no entero: no se adelanta, pero el resultado es el mismo.
+    let c = repetir("0", "1 index 90 lt { exch 3 mul 1 add 100 mod exch 0.1 add } if 1 index 77 eq { exch pop 95 exch } if", 3000, "");
+    let d = def(&c, 1, 2);
+    let [fc, fb, _] = motores(&d);
+    fc.evaluar_lote(&xs, &mut a, 300);
+    fb.evaluar_lote(&xs, &mut b, 300);
+    assert_eq!(a, b);
+}

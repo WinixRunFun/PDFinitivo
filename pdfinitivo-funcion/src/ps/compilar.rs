@@ -516,6 +516,31 @@ fn necesita_invariante(dag: &Dag, b: &BucleIR, s: usize) -> bool {
     false
 }
 
+/// Si `id` es la ranura `r` más un entero que se elige con condiciones ajenas a ella, el mayor
+/// valor absoluto de lo que puede sumar una vuelta.
+fn paso_acumulador(dag: &Dag, id: Id, r: Id, k: usize, n: usize) -> Option<f64> {
+    if id == r {
+        return Some(0.0);
+    }
+    let suma = |x: Id, c: Id| -> Option<f64> {
+        let v = dag.constante(c).filter(|v| v.is_finite() && v.trunc() == *v)?;
+        Some(paso_acumulador(dag, x, r, k, n)? + v.abs())
+    };
+    match dag.nodo(id) {
+        Nodo::Op2(Op2::Add, x, y) => suma(x, y).or_else(|| suma(y, x)),
+        Nodo::Op2(Op2::Sub, x, y) => suma(x, y),
+        Nodo::Sel(c, x, y) => {
+            let (mut visto, mut dep) = (FxMapa::default(), Vec::new());
+            ranuras_de(dag, c, n, &mut visto, &mut dep);
+            if dep[k] {
+                return None;
+            }
+            Some(paso_acumulador(dag, x, r, k, n)?.max(paso_acumulador(dag, y, r, k, n)?))
+        }
+        _ => None,
+    }
+}
+
 /// Analiza un bucle y genera su cuerpo. Devuelve el plan, los nodos de entrada (variables y
 /// luego invariantes) y las salidas vivas (índice de variable, nodo SalidaBucle).
 fn plan_bucle(dag: &mut Dag, b: &BucleIR, op: &Opciones, est: &mut Estadisticas) -> (PlanBucle, Vec<Id>, Vec<(usize, Id)>) {
@@ -588,7 +613,18 @@ fn plan_bucle(dag: &mut Dag, b: &BucleIR, op: &Opciones, est: &mut Estadisticas)
     let vars: Vec<usize> = resto.iter().map(|x| x.0).collect();
     let paso: Vec<Id> = resto.iter().map(|x| x.1).collect();
     let nv = vars.len();
-    let nucleo: Vec<usize> = (0..nv).collect();
+    // Contadores condicionales (`c ? x + K : x`): nadie más los lee, así que no deciden si el
+    // bucle entra en un ciclo. Se quedan en el cuerpo, pero fuera del estado.
+    let mut acumuladores: Vec<(usize, f64)> = Vec::new();
+    for (i, &k) in vars.iter().enumerate() {
+        if usadas_por_otros[k] || dag.ty(b.ranuras[k]) != Ty::N {
+            continue;
+        }
+        if let Some(kmax) = paso_acumulador(dag, paso[i], b.ranuras[k], k, n) {
+            acumuladores.push((i, kmax));
+        }
+    }
+    let nucleo: Vec<usize> = (0..nv).filter(|i| !acumuladores.iter().any(|a| a.0 == *i)).collect();
 
     // Registros del cuerpo: [A][B][invariantes][constantes][temporales].
     let reg_a = |i: usize| i as u32;
@@ -666,6 +702,7 @@ fn plan_bucle(dag: &mut Dag, b: &BucleIR, op: &Opciones, est: &mut Estadisticas)
         guardia: guardia_reg,
         nucleo,
         contadores: contadores.iter().map(|x| x.1).collect(),
+        acumuladores,
         brent: !op.sin_ciclos,
     };
     (plan, ins, outs)

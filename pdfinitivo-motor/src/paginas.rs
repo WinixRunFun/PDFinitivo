@@ -1,8 +1,8 @@
 //! Árbol de páginas: recuento, búsqueda de la página n y atributos heredados.
 //!
 //! Nunca recursivo. La búsqueda baja usando /Count para saltar subárboles enteros. Si el árbol es
-//! patológicamente hondo (un nodo por nivel), al pasar de cierto número de pasos se pre-inflan
-//! todos los object streams en paralelo y se sigue bajando sobre objetos ya preparados.
+//! patológicamente hondo (un nodo por nivel), al pasar de cierto número de pasos se indexan
+//! los objetos comprimidos en paralelo, en la misma pasada que los descomprime.
 
 use crate::documento::Documento;
 use crate::objetos::*;
@@ -111,7 +111,7 @@ impl Herencia {
 }
 
 /// Índice estructural del árbol de páginas para documentos enormes: nodos con /Kids, en arrays.
-struct Indice {
+pub(crate) struct Indice {
     /// número de objeto → posición en `nodos` (u32::MAX si no es nodo intermedio indexado)
     pos: Vec<u32>,
     nodos: Vec<NodoI>,
@@ -143,7 +143,8 @@ fn construir_indice(doc: &Documento) -> Indice {
         Some((num, cuenta, kids, hereda))
     });
     let n = doc.num_objetos() + 1;
-    let mut idx = Indice { pos: vec![u32::MAX; n], nodos: Vec::new(), hijos: Vec::new() };
+    let cantidad = partes.iter().map(Vec::len).sum();
+    let mut idx = Indice { pos: vec![u32::MAX; n], nodos: Vec::with_capacity(cantidad), hijos: Vec::new() };
     for parte in partes {
         for (num, cuenta, kids, hereda) in parte {
             if (num as usize) < n {
@@ -156,7 +157,7 @@ fn construir_indice(doc: &Documento) -> Indice {
     idx
 }
 
-/// Baja por el índice hasta la página `n`. Devuelve la referencia de la página y el camino de nodos.
+/// Devuelve la hoja y solo los nodos del camino que cambian atributos heredables.
 fn bajar_indice(doc: &Documento, idx: &Indice, raiz: u32, n: usize) -> Option<(u32, Vec<u32>)> {
     let mut camino = Vec::new();
     let mut nodo = raiz;
@@ -187,8 +188,10 @@ fn bajar_indice(doc: &Documento, idx: &Indice, raiz: u32, n: usize) -> Option<(u
             Some(&p) if p != u32::MAX => p,
             _ => return if restante == 0 { Some((nodo, camino)) } else { None },
         };
-        camino.push(nodo);
         let ni = &idx.nodos[p as usize];
+        if ni.hereda {
+            camino.push(nodo);
+        }
         let mut sig = None;
         for &k in &idx.hijos[ni.ini as usize..(ni.ini + ni.len) as usize] {
             let c = cuenta_de(k);
@@ -204,31 +207,21 @@ fn bajar_indice(doc: &Documento, idx: &Indice, raiz: u32, n: usize) -> Option<(u
 }
 
 fn pagina_por_indice(doc: &Documento, n: usize) -> Option<Pagina> {
-    static INDICE: std::sync::OnceLock<(usize, Indice)> = std::sync::OnceLock::new();
-    let (doc_id, idx) = INDICE.get_or_init(|| {
+    // El índice vive lo mismo que su documento. mapear_comprimidos ya
+    // obtiene cada ObjStm, así que no hace falta una precarga global.
+    let idx = doc.indice_paginas.get_or_init(|| {
         let t = std::time::Instant::now();
-        doc.precargar_objstms(crate::hilos::num_hilos());
-        if std::env::var_os("PDFINITIVO_TRAZA").is_some() {
-            eprintln!("precarga: {:?}", t.elapsed());
-        }
         let i = construir_indice(doc);
         if std::env::var_os("PDFINITIVO_TRAZA").is_some() {
             eprintln!("índice de páginas: {} nodos en {:?}", i.nodos.len(), t.elapsed());
         }
-        (doc as *const _ as usize, i)
+        i
     });
-    if *doc_id != doc as *const _ as usize {
-        return None;
-    }
     let raiz = doc.raiz().get(b"Pages")?.referencia()?.num;
     let (hoja, camino) = bajar_indice(doc, idx, raiz, n)?;
     // Herencia: de arriba abajo por el camino, solo los nodos que definen algo.
     let mut her = Herencia::default();
     for &c in &camino {
-        let p = idx.pos[c as usize];
-        if p != u32::MAX && !idx.nodos[p as usize].hereda {
-            continue;
-        }
         if let Some(d) = doc.objeto(c).dic() {
             her.tomar(d);
         }
@@ -309,4 +302,41 @@ fn terminar(doc: &Documento, nodo: Dic, referencia: Option<Ref>, her: Herencia) 
     let unidad = doc.get(&nodo, b"UserUnit").num().filter(|u| *u > 0.0 && u.is_finite()).unwrap_or(1.0);
     let recursos = her.recursos.as_ref().map(|o| doc.resolver(o)).and_then(|o| o.dic().cloned()).unwrap_or_default();
     Pagina { dic: nodo, referencia, media, recorte, rotacion: rotacion as i32, unidad, recursos }
+}
+
+#[cfg(test)]
+mod pruebas_indice {
+    use super::*;
+
+    fn documento() -> Documento {
+        Documento::desde_bytes(b"%PDF-1.6\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF".to_vec()).unwrap()
+    }
+
+    #[test]
+    fn saltar_ramas_y_conservar_herencia_en_orden() {
+        let doc = documento();
+        let idx = Indice {
+            pos: vec![u32::MAX, 0, 1, 2, 3],
+            nodos: vec![
+                NodoI { ini: 0, len: 2, cuenta: 6, hereda: true },
+                NodoI { ini: 2, len: 0, cuenta: 5, hereda: true },
+                NodoI { ini: 2, len: 1, cuenta: 1, hereda: false },
+                NodoI { ini: 3, len: 1, cuenta: 1, hereda: true },
+            ],
+            hijos: vec![2, 3, 4, 8],
+        };
+        assert_eq!(bajar_indice(&doc, &idx, 1, 5), Some((8, vec![1, 4])));
+        assert!(bajar_indice(&doc, &idx, 1, 6).is_none());
+    }
+
+    #[test]
+    fn el_indice_pertenece_a_cada_documento() {
+        let a = documento();
+        let b = documento();
+        let _ = pagina_por_indice(&a, 0);
+        assert!(a.indice_paginas.get().is_some());
+        assert!(b.indice_paginas.get().is_none());
+        let _ = pagina_por_indice(&b, 0);
+        assert!(b.indice_paginas.get().is_some());
+    }
 }

@@ -621,25 +621,35 @@ impl<'a> Formato<'a> {
         Some((p, self.color(b)?))
     }
 
-    /// Lo mismo que `vertice`, de un trozo que empieza en el vértice (solo con `bytes_enteros`).
     #[inline]
-    fn vertice_bytes(&self, p: &[u8]) -> ((f64, f64), Valor) {
-        #[inline(always)]
-        fn be(q: &[u8]) -> u64 {
-            match *q {
-                [a] => a as u64,
-                [a, b] => u16::from_be_bytes([a, b]) as u64,
-                [a, b, c] => (u16::from_be_bytes([a, b]) as u64) << 8 | c as u64,
-                [a, b, c, d] => u32::from_be_bytes([a, b, c, d]) as u64,
-                _ => q.iter().fold(0u64, |v, &b| (v << 8) | b as u64),
-            }
+    fn entero_be(q: &[u8]) -> u64 {
+        match *q {
+            [a] => a as u64,
+            [a, b] => u16::from_be_bytes([a, b]) as u64,
+            [a, b, c] => (u16::from_be_bytes([a, b]) as u64) << 8 | c as u64,
+            [a, b, c, d] => u32::from_be_bytes([a, b, c, d]) as u64,
+            _ => q.iter().fold(0u64, |v, &b| (v << 8) | b as u64),
         }
-        let (nc, nk) = (self.bpc as usize / 8, self.bpcomp as usize / 8);
+    }
+
+    #[inline]
+    fn xy_bytes(&self, p: &[u8]) -> (f64, f64) {
+        let nc = self.bpc as usize / 8;
         let dec = &self.dec;
-        let x = be(&p[..nc]) as f64 / self.maxc * (dec[1] - dec[0]) + dec[0];
-        let y = be(&p[nc..2 * nc]) as f64 / self.maxc * (dec[3] - dec[2]) + dec[2];
-        let color = self.color_con(|k| Some(be(&p[2 * nc + k * nk..2 * nc + (k + 1) * nk])));
-        ((x, y), color.unwrap_or_default())
+        let x = Self::entero_be(&p[..nc]) as f64 / self.maxc * (dec[1] - dec[0]) + dec[0];
+        let y = Self::entero_be(&p[nc..2 * nc]) as f64 / self.maxc * (dec[3] - dec[2]) + dec[2];
+        (x, y)
+    }
+
+    #[inline]
+    fn color_vertice(&self, p: &[u8]) -> Valor {
+        if self.bytes_enteros() {
+            let (nc, nk) = (self.bpc as usize / 8, self.bpcomp as usize / 8);
+            self.color_con(|k| Some(Self::entero_be(&p[2 * nc + k * nk..2 * nc + (k + 1) * nk])))
+                .unwrap_or_default()
+        } else {
+            self.color(&mut Bits { d: p, pos: 2 * self.bpc as usize }).unwrap_or_default()
+        }
     }
 }
 

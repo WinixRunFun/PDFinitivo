@@ -629,6 +629,51 @@ fn ventana_anticipada(t: &TareaEmit) -> Option<Arc<[u8]>> {
     Some(Arc::from(cola))
 }
 
+/// Alfabeto completo para una ventana conocida. Las primeras 256 entradas
+/// son la identidad y las demás remiten al byte heredado. Si la entrada
+/// contiene una marca inválida, repetir por la ruta que conserva el prefijo.
+fn traducir(prefijo: &[u16], w: &[u8], scratch: &mut Vec<u8>) -> bool {
+    if w.len() != VENTANA || prefijo.len() < 4 * VENTANA {
+        return false;
+    }
+    let mut tabla = [0u8; 1 << 16];
+    for (i, b) in tabla[..256].iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    tabla[256..256 + VENTANA].copy_from_slice(w);
+    scratch.resize(prefijo.len(), 0);
+    let mut mayor = 0u16;
+    for (&v, b) in prefijo.iter().zip(scratch.iter_mut()) {
+        mayor = mayor.max(v);
+        *b = tabla[v as usize];
+    }
+    if mayor as usize >= 256 + VENTANA {
+        scratch.clear();
+        return false;
+    }
+    true
+}
+
+#[test]
+fn tabla_con_literales_referencias_y_marca_invalida() {
+    let w: Vec<u8> = (0..VENTANA).map(|i| (i % 251) as u8).collect();
+    let mut pref = vec![0u16; 4 * VENTANA];
+    let mut scratch = Vec::new();
+    for (i, v) in pref.iter_mut().enumerate() {
+        *v = (i % (256 + VENTANA)) as u16;
+    }
+    assert!(!traducir(&pref, &w[1..], &mut scratch));
+    assert!(!traducir(&pref[..8], &w, &mut scratch));
+    assert!(traducir(&pref, &w, &mut scratch));
+    assert_eq!(scratch.len(), pref.len());
+    for (&v, &b) in pref.iter().zip(&scratch) {
+        assert_eq!(b, if v < 256 { v as u8 } else { w[v as usize - 256] });
+    }
+    pref[100] = MARCA_MALA;
+    assert!(!traducir(&pref, &w, &mut scratch));
+    assert!(scratch.is_empty());
+}
+
 /// Resuelve y entrega una pieza. Devuelve la ventana tras ella si se pidió.
 fn emitir(t: &TareaEmit, scratch: &mut Vec<u8>, sumidero: &(dyn Fn(u64, &[u8]) + Sync)) -> (Option<Arc<[u8]>>, Result<(), Error>) {
     let p = &t.pieza;
@@ -638,7 +683,7 @@ fn emitir(t: &TareaEmit, scratch: &mut Vec<u8>, sumidero: &(dyn Fn(u64, &[u8]) +
     let falta = VENTANA - w.len();
     scratch.clear();
     let mut r = Ok(());
-    if a < n16 {
+    if a < n16 && !traducir(&p.pref16[a..b.min(n16)], w, scratch) {
         for &v in &p.pref16[a..b.min(n16)] {
             let x = if v < 256 {
                 v as u8

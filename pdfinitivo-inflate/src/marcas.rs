@@ -6,13 +6,15 @@
 //! anterior al trozo" (alineada a su final); `MARCA_MALA` es una referencia más atrás que esa
 //! ventana (stream inválido: se detecta al resolver).
 
-use crate::nucleo::{simbolo_lento, Bloque, Estado, Simbolo};
+use crate::nucleo::{mascara, simbolo_lento, Bloque, Estado, Lector, Simbolo};
+use crate::tablas::{fija_combinada, DIST_BASE, FIJA_MASK};
 use crate::Error;
 
 pub const VENTANA: usize = 32 * 1024;
 pub const MARCA_MALA: u16 = u16::MAX;
 
 pub trait Salida {
+    fn progresar_fijo(&mut self, l: &mut Lector, inp: &[u8], limite: u64) -> bool;
     fn len(&self) -> usize;
     /// Entrada de literal(es) de la tabla (1 o 2 literales).
     fn lits(&mut self, e: u32);
@@ -32,6 +34,57 @@ pub struct SalidaU16 {
 }
 
 impl Salida for SalidaU16 {
+    // Un marcador es un símbolo literal en un alfabeto más grande. LZ77
+    // solo copia símbolos. Podemos retrasar la comprobación de si ya es
+    // posible volver a bytes hasta después de un lote de copias.
+    fn progresar_fijo(&mut self, l: &mut Lector, inp: &[u8], limite: u64) -> bool {
+        let ini = self.v.len();
+        if ini < VENTANA || self.libre() < 1024 || l.pos + 8 > inp.len() {
+            return false;
+        }
+        let t = fija_combinada();
+        let hasta = (ini + VENTANA).min(self.tope - 260);
+        self.v.resize(hasta + 260, 0);
+        let v = &mut self.v[..];
+        let mut p = ini;
+        while p < hasta && l.bits() < limite && l.pos + 8 <= inp.len() {
+            l.rellenar(inp);
+            let bits = l.bb;
+            let e = t[(bits & FIJA_MASK) as usize];
+            let n = ((e >> 15) & 511) as usize;
+            if n == 0 {
+                let mut prueba = *l;
+                let Ok(Simbolo::Copia { len, dist }) =
+                    simbolo_lento(&mut prueba, inp, crate::tablas::fijas()) else { break };
+                *l = prueba;
+                if dist >= len {
+                    v.copy_within(p-dist..p-dist+len, p);
+                } else {
+                    for j in 0..len { v[p+j] = v[p+j-dist]; }
+                }
+                p += len;
+                continue;
+            }
+            let total = e & 31;
+            let shift = (e >> 5) & 31;
+            let d = DIST_BASE[((e >> 10) & 31) as usize] as usize
+                + ((bits >> shift) & mascara(total - shift)) as usize;
+            l.consumir(total);
+            if n == 1 {
+                v[p] = (e >> 24) as u16;
+            } else if d >= 8 && n <= 8 {
+                v.copy_within(p-d..p-d+8, p);
+            } else {
+                for j in 0..n { v[p+j] = v[p+j-d]; }
+            }
+            p += n;
+        }
+        self.v.truncate(p);
+        if let Some(i) = self.v[ini..].iter().rposition(|&x| x >= 256) {
+            self.ultima = ini + i + 1;
+        }
+        p != ini
+    }
     fn len(&self) -> usize {
         self.v.len()
     }
@@ -158,6 +211,9 @@ pub fn inflar_lento<S: Salida>(
                 if parar_limpio && out.limpio() {
                     return Ok(ParadaL::Limpio);
                 }
+                if st.fijas && out.progresar_fijo(&mut st.l, inp, lim_simbolo) {
+                    continue;
+                }
                 let (l, t) = st.partes();
                 let s = simbolo_lento(l, inp, t)?;
                 if st.l.rebasado(inp) {
@@ -179,5 +235,48 @@ pub fn inflar_lento<S: Salida>(
             },
             Bloque::Fin => return Ok(ParadaL::FinStream),
         }
+    }
+}
+
+#[cfg(test)]
+mod pruebas_fijas {
+    use super::*;
+
+    #[test]
+    fn copias_fijas_con_marcadores_limite_y_solapamiento() {
+        // Símbolos de un bloque fijo, sin cabecera. La primera copia lee
+        // desde 32 KiB atrás. La segunda repite el último símbolo.
+        let mut entrada = Vec::new();
+        let mut bit = 0usize;
+        let mut poner = |codigo: u32, n: usize| {
+            for j in (0..n).rev() {
+                if bit % 8 == 0 { entrada.push(0u8); }
+                entrada[bit / 8] |= (((codigo >> j) & 1) as u8) << (bit % 8);
+                bit += 1;
+            }
+        };
+        poner(4, 7); // longitud 6
+        poner(29, 5);
+        poner(8191, 13); // distancia 32768
+        poner(197, 8); // longitud 258
+        poner(0, 5); // distancia 1
+        poner(48 + 65, 8); // A
+        poner(400 + 111, 9); // 255
+        poner(0, 7); // fin de bloque
+        entrada.extend_from_slice(&[0; 16]);
+        let mut l = Lector { bb: 0, nb: 0, pos: 0 };
+        let mut out = SalidaU16 { v: vec![1; VENTANA], ultima: 6, tope: VENTANA + 2048 };
+        out.v[5] = 1234;
+        assert!(out.progresar_fijo(&mut l, &entrada, 24));
+        assert_eq!(l.bits(), 25);
+        assert_eq!(&out.v[VENTANA..], &[1, 1, 1, 1, 1, 1234]);
+        assert_eq!(out.ultima, VENTANA + 6);
+        assert!(out.progresar_fijo(&mut l, &entrada, u64::MAX));
+        assert_eq!(l.bits(), 55);
+        assert_eq!(out.ultima, VENTANA + 264);
+        assert_eq!(&out.v[VENTANA + 6..out.ultima], &[1234; 258]);
+        assert_eq!(&out.v[out.ultima..], &[65, 255]);
+        assert!(!out.progresar_fijo(&mut l, &entrada, u64::MAX));
+        assert_eq!(l.bits(), 55);
     }
 }

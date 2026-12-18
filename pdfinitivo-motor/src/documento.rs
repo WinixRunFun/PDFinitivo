@@ -85,6 +85,7 @@ pub struct ObjStm {
 
 pub struct Documento {
     pub datos: Mapa,
+    pub(crate) indice_paginas: std::sync::OnceLock<crate::paginas::Indice>,
     secciones: Vec<Seccion>,
     tam: usize,
     cache: Tabla<Objeto>,
@@ -113,6 +114,7 @@ impl Documento {
             return Err(Error::NoEsPdf);
         }
         let mut doc = Documento {
+            indice_paginas: std::sync::OnceLock::new(),
             secciones: Vec::new(),
             tam: 0,
             cache: Tabla::new(1),
@@ -478,13 +480,21 @@ impl Documento {
     /// Los bytes van desde el inicio del objeto hasta el siguiente (o el final del stream).
     pub fn mapear_comprimidos<T: Send, F: Fn(u32, &[u8]) -> Option<T> + Sync>(&self, hilos: usize, f: F) -> Vec<Vec<T>> {
         let mut stms: Vec<u32> = Vec::new();
+        // Registrar una sola vez cada flujo al recorrer la xref. El mapa
+        // ocupa un bit por número de objeto. Acotarlo para xref dispersas.
+        let mut vistos = vec![0u64; (self.tam / 64 + 1).min(1 << 20)];
         for s in &self.secciones {
             if let TipoSec::Stream { .. } = s.tipo {
                 for n in s.primero..s.primero + s.cuenta {
                     if let Entrada::EnStream(stm, _) = self.entrada(n) {
-                        if stms.last() != Some(&stm) {
-                            stms.push(stm);
+                        if let Some(palabra) = vistos.get_mut(stm as usize / 64) {
+                            let bit = 1u64 << (stm % 64);
+                            if *palabra & bit != 0 {
+                                continue;
+                            }
+                            *palabra |= bit;
                         }
+                        stms.push(stm);
                     }
                 }
             }

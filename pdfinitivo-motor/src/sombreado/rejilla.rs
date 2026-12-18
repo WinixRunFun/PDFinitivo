@@ -68,13 +68,13 @@ fn a_dispositivo(m: &Matriz, p: (f64, f64), c: Valor) -> Vertice {
 
 /// Caja en muestras de un conjunto de vértices: columnas [x0, x1) y filas [y0, y1].
 /// `None` si no toca el lienzo.
-fn caja<'a>(vs: impl Iterator<Item = &'a Vertice>, ws: usize, hs: usize) -> Option<(usize, usize, f32, f32)> {
+fn caja(vs: impl Iterator<Item = (f32, f32)>, ws: usize, hs: usize) -> Option<(usize, usize, f32, f32)> {
     let (mut xmin, mut xmax, mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
-    for p in vs {
-        xmin = xmin.min(p.x);
-        xmax = xmax.max(p.x);
-        y0 = y0.min(p.y);
-        y1 = y1.max(p.y);
+    for (x, y) in vs {
+        xmin = xmin.min(x);
+        xmax = xmax.max(x);
+        y0 = y0.min(y);
+        y1 = y1.max(y);
     }
     let x0 = (xmin.floor() as usize).min(ws);
     let x1 = (xmax.ceil() as usize).min(ws);
@@ -133,7 +133,10 @@ impl Reparto {
 }
 
 struct Lote {
-    v: Vec<Vertice>,
+    // Para descartar tramos tapados bastan las posiciones. El color queda
+    // en el flujo original, con acceso directo desde el índice del vértice.
+    v: Vec<(f32, f32)>,
+    base: usize,
     tramos: Vec<Tramo>,
     reparto: Reparto,
 }
@@ -153,19 +156,15 @@ fn preparar(
     let mut v = Vec::with_capacity(n);
     // Hay datos para todos: `intentar` contó solo filas completas.
     let k = fmt.paso_vertice();
-    if fmt.bytes_enteros() {
-        for i in 0..n {
-            let ini = (a * ancho + i) * k;
-            let (p, c) = fmt.vertice_bytes(&datos[ini..]);
-            v.push(a_dispositivo(m, p, c));
-        }
-    } else {
-        let mut bits = Bits { d: datos, pos: a * ancho * k * 8 };
-        for _ in 0..n {
-            let Some((p, c)) = fmt.vertice(&mut bits) else { break };
-            bits.alinear();
-            v.push(a_dispositivo(m, p, c));
-        }
+    let base = a * ancho * k;
+    for p in datos[base..].chunks(k).take(n) {
+        let xy = if fmt.bytes_enteros() {
+            fmt.xy_bytes(p)
+        } else {
+            let Some(xy) = fmt.coordenada(&mut Bits { d: p, pos: 0 }) else { break };
+            xy
+        };
+        v.push(a_muestras(m, xy));
     }
     let filas = v.len() / ancho - 1;
     let capacidad = filas * (ancho - 1).div_ceil(CELDAS);
@@ -176,13 +175,13 @@ fn preparar(
             let ini = f * ancho + x;
             let n = CELDAS.min(ancho - 1 - x);
             let vs = v[ini..=ini + n].iter().chain(&v[ini + ancho..=ini + ancho + n]);
-            if let Some((x0, x1, y0, y1)) = caja(vs, ws, hs) {
+            if let Some((x0, x1, y0, y1)) = caja(vs.copied(), ws, hs) {
                 reparto.anotar(tramos.len(), y0, y1);
                 tramos.push(Tramo { ini, n, x0, x1, y0, y1 });
             }
         }
     }
-    Lote { v, tramos, reparto }
+    Lote { v, base, tramos, reparto }
 }
 
 struct Franja {
@@ -238,17 +237,24 @@ impl Franja {
     }
 
     #[inline]
-    fn tramo_rejilla(&mut self, t: &Tramo, v: &[Vertice], ancho: usize) {
+    fn tramo_rejilla(&mut self, t: &Tramo, lote: &Lote, ancho: usize, fmt: &Formato, datos: &[u8]) {
         if !self.pendiente(t) {
             return;
         }
-        let arriba = &v[t.ini..=t.ini + t.n];
-        let abajo = &v[t.ini + ancho..=t.ini + ancho + t.n];
-        // Orden de pintado de cada celda: (a, b, c) y luego (b, d, c). Aquí, al revés.
-        for i in (0..t.n).rev() {
-            let (a, b, c, d) = (arriba[i], arriba[i + 1], abajo[i], abajo[i + 1]);
+        let paso = fmt.paso_vertice();
+        let leer = |i: usize| {
+            let (x, y) = lote.v[i];
+            let c = fmt.color_vertice(&datos[lote.base + i * paso..]);
+            Vertice { x, y, c }
+        };
+        // La columna izquierda de una celda pasa a ser la derecha de la siguiente.
+        let fin = t.ini + t.n;
+        let (mut b, mut d) = (leer(fin), leer(fin + ancho));
+        for i in (t.ini..fin).rev() {
+            let (a, c) = (leer(i), leer(i + ancho));
             self.triangulo(b, d, c);
             self.triangulo(a, b, c);
+            (b, d) = (a, c);
         }
     }
 
@@ -355,7 +361,7 @@ fn dibujar(fmt: &Formato, conv: &Conversion, datos: &[u8], ancho: usize, filas: 
         let mut f = Franja::nueva(i, w, h);
         for lote in lotes.iter().rev() {
             for j in lote.reparto.al_reves(i, lote.tramos.len()) {
-                f.tramo_rejilla(&lote.tramos[j], &lote.v, ancho);
+                f.tramo_rejilla(&lote.tramos[j], lote, ancho, fmt, datos);
             }
         }
         (f.resolver(w, conv), f.candidatos, f.omitidos)
@@ -377,7 +383,7 @@ pub(super) fn rasterizar_lista(tris: &[Tri], conv: &Conversion, m: &Matriz, lien
     let mut tramos = Vec::with_capacity(dev.len().div_ceil(GRUPO));
     let mut reparto = Reparto::nuevo(hs.div_ceil(FILAS), dev.len().div_ceil(GRUPO));
     for (g, trozo) in dev.chunks(GRUPO).enumerate() {
-        if let Some((x0, x1, y0, y1)) = caja(trozo.iter().flatten(), ws, hs) {
+        if let Some((x0, x1, y0, y1)) = caja(trozo.iter().flatten().map(|p| (p.x, p.y)), ws, hs) {
             reparto.anotar(tramos.len(), y0, y1);
             tramos.push(Tramo { ini: g * GRUPO, n: trozo.len(), x0, x1, y0, y1 });
         }

@@ -102,12 +102,10 @@ mod sys {
     const MAP_PRIVATE: i32 = 2;
     #[cfg(not(target_os = "linux"))]
     const MAP_PRIVATE: i32 = 2;
-    const MADV_WILLNEED: i32 = 3;
 
     extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> i32;
-        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
     }
 
     pub fn mapear(f: File, len: usize) -> io::Result<Mapa> {
@@ -116,7 +114,6 @@ mod sys {
             if p as isize == -1 {
                 return Err(io::Error::last_os_error());
             }
-            let _ = madvise(p, len, MADV_WILLNEED);
             Ok(Mapa { ptr: p as *const u8, len, _f: Some(f), respaldo: Vec::new() })
         }
     }

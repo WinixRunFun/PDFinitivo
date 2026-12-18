@@ -241,8 +241,31 @@ fn encaja(ctx: &Ctx, j: usize, st: &Estado) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Decodificación de una pieza.
 
+/// Avisa al sistema de que se va a leer este trozo. Si los datos son un fichero mapeado, lo
+/// trae con lecturas grandes en vez de página a página; si no lo son, no hace nada.
+#[cfg(unix)]
+fn avisar(datos: &[u8], desde: usize, n: usize) {
+    const PAGINA: usize = 1 << 16; // múltiplo de cualquier tamaño de página habitual
+    const MADV_WILLNEED: i32 = 3;
+    extern "C" {
+        fn madvise(addr: *mut core::ffi::c_void, len: usize, consejo: i32) -> i32;
+    }
+    let base = datos.as_ptr() as usize;
+    let ini = (base + desde.min(datos.len())).next_multiple_of(PAGINA);
+    let fin = (base + (desde + n).min(datos.len())) / PAGINA * PAGINA;
+    if fin > ini {
+        // SAFETY: páginas enteras dentro de `datos`; el consejo no cambia su contenido.
+        unsafe { madvise(ini as *mut core::ffi::c_void, fin - ini, MADV_WILLNEED) };
+    }
+}
+#[cfg(not(unix))]
+fn avisar(_: &[u8], _: usize, _: usize) {}
+
 fn decodificar(ctx: &Ctx, t: TareaDec) -> (Pieza, Option<TareaDec>) {
     let datos = ctx.datos;
+    if t.k == 0 {
+        avisar(datos, t.j * ctx.trozo, ctx.trozo);
+    }
     let (lim, por_simbolo) = objetivo(ctx, t.j);
     if t.k == 0 && std::env::var_os("PDFINITIVO_TRAZA_INF").is_some() {
         let a = |j: usize| if j < ctx.nseg { format!("{:?}", ctx.analisis(j)) } else { "-".into() };

@@ -12,6 +12,14 @@ use std::sync::Arc;
 
 pub type Px = [f32; 4];
 
+mod huellas;
+pub use huellas::Huellas;
+pub(crate) use huellas::transponer;
+
+fn altura(h: usize, hilos: usize) -> usize {
+    if hilos <= 1 { h } else { (h / (hilos * 2)).clamp(8, 128) }
+}
+
 // Repartir tramos consecutivos y concatenarlos en el mismo orden conserva
 // incluso el orden de las sumas de área. Evita un barrido en serie de
 // decenas de millones de segmentos de un único camino.
@@ -62,7 +70,7 @@ impl Lienzo {
             Some(c) => [c[0], c[1], c[2], 1.0],
             None => [0.0; 4],
         };
-        let alto_franja = if hilos <= 1 { h.max(1) } else { (h / (hilos * 2)).clamp(8, 128) };
+        let alto_franja = altura(h, hilos).max(1);
         let nf = if w == 0 { 0 } else { h.div_ceil(alto_franja) };
         // Las franjas se crean cuando hay algo que pintar en ellas.
         Lienzo { w, h, alto_franja, hilos, ini, franjas: (0..nf).map(|_| None).collect() }
@@ -471,6 +479,10 @@ impl<'r> Franja<'r> {
                 _ => None,
             };
             match o {
+                Orden::Huellas(t) => {
+                    debug_assert!(self.recortes.is_empty() && self.capas.len() == 1 && saltando == 0);
+                    t.aplicar(self.w, self.y0 as usize, self.h, &mut self.capas[0].px);
+                }
                 Orden::Pintar { forma, cob, fuente, comp } => {
                     if saltando > 0 {
                         continue;

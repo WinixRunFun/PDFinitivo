@@ -111,6 +111,8 @@ pub enum Cobertura {
 }
 
 pub enum Orden {
+    /// Pinturas ya rasterizadas, en orden por franja. Solo en la lista raíz.
+    Huellas(Box<crate::composicion::Huellas>),
     Pintar { forma: Arc<Forma>, cob: Cobertura, fuente: Fuente, comp: Comp },
     /// Interseca el recorte actual con una forma. Se deshace con `FinRecorte`.
     Recortar { forma: Arc<Forma>, regla: Regla },

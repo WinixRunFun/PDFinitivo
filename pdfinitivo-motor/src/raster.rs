@@ -60,6 +60,9 @@ pub struct Aplanador {
 }
 
 impl Aplanador {
+    /// Una parte sin segmentos puede ampliar la caja derecha del conjunto.
+    pub(crate) fn recorte_derecho(&self) -> bool { self.derecha }
+
     pub fn new(lienzo: [f64; 4]) -> Self {
         Aplanador {
             lienzo,

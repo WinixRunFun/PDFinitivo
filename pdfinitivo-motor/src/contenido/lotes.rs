@@ -39,8 +39,17 @@ fn dividir(d: &[u8], paso: usize) -> Vec<&[u8]> {
 // sustituye también sus componentes. Las órdenes sc y SC solo cambian estos.
 type Resumen<'a> = [Option<&'a [u8]>; 14];
 
-fn resumir(d: &[u8]) -> Option<Resumen<'_>> {
+/// Cada corte empieza antes de los operandos de m o re. La última entrada
+/// apunta justo antes de S. Se conserva un único pintado para todo el trazo.
+struct Trazo {
+    cortes: Vec<usize>,
+    fin: usize,
+}
+
+fn resumir(d: &[u8], dividir_trazos: bool) -> Option<(Resumen<'_>, Vec<Trazo>)> {
     let mut r = [None; 14];
+    let mut trazos = Vec::new();
+    let mut cortes = Vec::new();
     let (mut i, mut ini, mut pila) = (0, 0, 0usize);
     let (mut texto, mut camino, mut array) = (false, false, false);
     let mut nombre = None;
@@ -92,6 +101,24 @@ fn resumir(d: &[u8]) -> Option<Resumen<'_>> {
         if matches!(c, b'0'..=b'9'|b'-'|b'+'|b'.') { numeros += 1; continue; }
         if array { return None; }
         let op = &d[p..i];
+        if dividir_trazos {
+            match op {
+                b"m" | b"re" => {
+                    if !camino {
+                        cortes.clear();
+                        cortes.push(ini);
+                    } else if cortes.last().is_some_and(|&ultimo| ini - ultimo >= PASO / 2) {
+                        cortes.push(ini);
+                    }
+                }
+                b"l" | b"c" | b"v" | b"y" | b"h" => {}
+                b"S" if cortes.len() >= 4 && numeros == 0 && !texto => {
+                    cortes.push(ini);
+                    trazos.push(Trazo { cortes: std::mem::take(&mut cortes), fin: i });
+                }
+                _ => cortes.clear(),
+            }
+        }
         let instruccion = Some(&d[ini..i]);
         let nom = nombre.take();
         let cantidad = std::mem::take(&mut numeros);
@@ -127,7 +154,7 @@ fn resumir(d: &[u8]) -> Option<Resumen<'_>> {
             r[campo] = instruccion;
         }
     }
-    (limpio && !array && !texto && !camino && pila == 0).then_some(r)
+    (limpio && !array && !texto && !camino && pila == 0).then_some((r, trazos))
 }
 
 impl<'d> Interprete<'d> {
@@ -173,6 +200,7 @@ impl<'d> Interprete<'d> {
             fin: bool,
         }
         let hilos = self.hilos;
+        let dividir_trazos = std::env::var_os("PDFINITIVO_SIN_SUBTRAZOS").is_none();
         let objetivo = 2 * hilos * paso;
         let cola = Mutex::new(Cola { trozos: BTreeMap::new(), tope: 3 * objetivo as u64, fin: false });
         let cv = Condvar::new();
@@ -248,10 +276,10 @@ impl<'d> Interprete<'d> {
                         continue;
                     }
                     minimo = objetivo;
-                    let resumenes = mapear(usar, hilos, |i| resumir(partes[i]));
+                    let resumenes = mapear(usar, hilos, |i| resumir(partes[i], dividir_trazos && partes[i].len() >= PASO * 2));
                     let mut estados = Vec::with_capacity(usar);
                     for r in &resumenes {
-                        let Some(r) = r else { roto = true; break; };
+                        let Some((r, _)) = r else { roto = true; break; };
                         estados.push(prefijo.est.clone());
                         for op in r.iter().flatten() { prefijo.ejecutar(op); }
                     }
@@ -260,8 +288,7 @@ impl<'d> Interprete<'d> {
                         let mut it = nuevo();
                         it.est = estados[i].clone();
                         if partes[i].len() <= 2 * paso { it.hilos = 1; }
-                        it.ejecutar(partes[i]);
-                        it.lista.ordenes
+                        it.lote(partes[i], &resumenes[i].as_ref().unwrap().1, hilos)
                     });
                     let mut lista = Lista::new(ancho, alto);
                     lista.ordenes.reserve_exact(grupos.iter().map(Vec::len).sum());
@@ -297,14 +324,17 @@ impl<'d> Interprete<'d> {
         let n = partes.len();
         let traza = std::env::var_os("PDFINITIVO_TRAZA").is_some();
         let t = std::time::Instant::now();
-        let resumenes = mapear(n, self.hilos, |i| resumir(partes[i]));
+        let dividir_trazos = std::env::var_os("PDFINITIVO_SIN_SUBTRAZOS").is_none();
+        let resumenes = mapear(n, self.hilos, |i| resumir(partes[i], dividir_trazos && partes[i].len() >= PASO * 2));
         if resumenes.iter().any(Option::is_none) { return false; }
         if self.hay_tipo3() { return false; }
         let nuevo = || Self::new(self.doc, self.caches, self.lista.ancho, self.lista.alto,
             self.ctm_base, self.est.recursos.clone());
         let mut prefijo = nuevo();
         let mut estados = Vec::with_capacity(n);
-        for r in resumenes.into_iter().flatten() {
+        let mut planes = Vec::with_capacity(n);
+        for (r, plan) in resumenes.into_iter().flatten() {
+            planes.push(plan);
             estados.push(prefijo.est.clone());
             for op in r.into_iter().flatten() { prefijo.ejecutar(op); }
         }
@@ -316,8 +346,7 @@ impl<'d> Interprete<'d> {
                 let mut it = nuevo();
                 it.est = estados[i].clone();
                 if i != mayor { it.hilos = 1; }
-                it.ejecutar(partes[i]);
-                it.lista.ordenes
+                it.lote(partes[i], &planes[i], self.hilos)
             })
         };
         match lienzo {
@@ -352,7 +381,81 @@ impl<'d> Interprete<'d> {
         }
         true
     }
+
+    /// Interpreta un lote validado: los trazos grandes de su plan se reparten entre hilos y
+    /// las pinturas pequeñas seguidas se convierten en contribuciones por píxel. `hilos` es el
+    /// número de hilos de la página, que fija la altura de las franjas.
+    fn lote(mut self, d: &[u8], plan: &[Trazo], hilos: usize) -> Vec<Orden> {
+        let mut cursor = 0;
+        for tr in plan {
+            self.ejecutar(&d[cursor..tr.cortes[0]]);
+            if !self.trazo_partido(d, tr) {
+                self.ejecutar(&d[tr.cortes[0]..tr.fin]);
+            }
+            cursor = tr.fin;
+        }
+        self.ejecutar(&d[cursor..]);
+        if std::env::var_os("PDFINITIVO_SIN_HUELLAS").is_none() {
+            composicion::transponer(&mut self.lista, hilos);
+        }
+        self.lista.ordenes
+    }
+
+    fn trazo_partido(&mut self, d: &[u8], tr: &Trazo) -> bool {
+        let m = self.est.ctm;
+        if self.hilos < 2 || !self.camino.is_empty() || self.recorte_pend.is_some()
+            || !self.est.trazo.guiones.is_empty() || !m.escala_media().is_finite()
+            || m.escala_media() <= 0.0 {
+            return false;
+        }
+        let tol = 0.15 / m.escala_max().max(1e-300);
+        let t = std::time::Instant::now();
+        let mut partes = mapear(tr.cortes.len()-1, self.hilos, |j| {
+            let mut it = Self::new(self.doc, self.caches, self.lista.ancho, self.lista.alto,
+                                   self.ctm_base, self.est.recursos.clone());
+            it.hilos = 1;
+            it.ejecutar(&d[tr.cortes[j]..tr.cortes[j+1]]);
+            if !it.lista.ordenes.is_empty() || !matches!(it.camino.first(), Some(Seg::M(..))) { return None; }
+            let mut ap = Aplanador::new(self.lienzo);
+            let mut trazador = Trazador::new(&mut ap, m, &self.est.trazo);
+            for p in &Self::polilineas(&it.camino, tol) {
+                trazador.polilinea(p);
+            }
+            Some((ap, it.actual, it.inicio))
+        });
+        if partes.iter().any(Option::is_none) { return false; }
+        let (_, actual, inicio) = partes.last().unwrap().as_ref().unwrap();
+        self.actual = *actual;
+        self.inicio = *inicio;
+        let mut planos = partes.drain(..).flatten().map(|p| p.0).collect();
+        let dividido = t.elapsed();
+        if self.est.modo == Modo::Normal && self.est.mascara.is_none()
+            && self.est.recortes == 0 && !self.est.traz.espacio.es_patron()
+            && self.est.ca_traz.is_finite() && self.est.traz.rgb.iter().all(|c| c.is_finite())
+            && std::env::var_os("PDFINITIVO_SIN_HUELLAS").is_none() {
+            match composicion::Huellas::trazo(planos, self.lista.ancho as usize, self.lista.alto as usize,
+                                               self.hilos, self.est.traz.rgb, self.est.ca_traz.clamp(0.0,1.0)) {
+                Ok(h) => {
+                    if std::env::var_os("PDFINITIVO_TRAZA").is_some() {
+                        eprintln!("subtrazos {} en {:?}, raster por franjas {:?}", tr.cortes.len()-1, dividido, t.elapsed()-dividido);
+                    }
+                    self.lista.ordenes.push(Orden::Huellas(Box::new(h)));
+                    return true;
+                }
+                Err(original) => planos = original,
+            }
+        }
+        self.pintar_trazo(Aplanador::unir(planos, self.lienzo), 1.0);
+        if std::env::var_os("PDFINITIVO_TRAZA").is_some() {
+            eprintln!("subtrazos {} en {:?}, unión {:?}", tr.cortes.len()-1, dividido, t.elapsed()-dividido);
+        }
+        true
+    }
 }
+
+#[cfg(test)]
+#[path = "pruebas_huellas.rs"]
+mod pruebas_huellas;
 
 #[cfg(test)]
 mod pruebas {

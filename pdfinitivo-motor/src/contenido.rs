@@ -1117,19 +1117,38 @@ impl<'d> Interprete<'d> {
 
 /// Elige la cobertura: muchos subcaminos todos finos → modelo estadístico.
 pub fn elegir_cobertura(f: &Forma, regla: Regla) -> Cobertura {
-    if regla == Regla::NoNula && f.subcaminos.len() >= 1024 {
+    elegir_por_indice(f.subcaminos.len(), regla, |i| subcamino(f, i))
+}
+
+fn subcamino(f: &Forma, i: usize) -> &[[f32;4]] {
+    let a = f.subcaminos[i] as usize;
+    let b = f.subcaminos.get(i+1).map_or(f.segs.len(), |&x| x as usize);
+    &f.segs[a..b]
+}
+
+pub(crate) fn cobertura_partida(partes: &[Forma]) -> Cobertura {
+    let mut n = 0;
+    let finales: Vec<usize> = partes.iter().map(|f| {
+        n += f.subcaminos.len();
+        n
+    }).collect();
+    elegir_por_indice(n, Regla::NoNula, |i| {
+        let j = finales.partition_point(|&fin| fin <= i);
+        subcamino(&partes[j], i - if j == 0 { 0 } else { finales[j-1] })
+    })
+}
+
+fn elegir_por_indice<'a>(n: usize, regla: Regla, obtener: impl Fn(usize) -> &'a [[f32;4]]) -> Cobertura {
+    if regla == Regla::NoNula && n >= 1024 {
         // Grosor medio de los subcaminos: área de la caja / perímetro aproximado.
         // Se decide con una muestra para no recorrerlo todo.
-        let n = f.subcaminos.len();
         let paso = (n / 256).max(1);
         let mut finos = 0;
         let mut total = 0;
         let mut i = 0;
         while i < n {
-            let a = f.subcaminos[i] as usize;
-            let b = if i + 1 < n { f.subcaminos[i + 1] as usize } else { f.segs.len() };
-            if b > a {
-                let segs = &f.segs[a..b];
+            let segs = obtener(i);
+            if !segs.is_empty() {
                 // Área firmada y longitud del contorno.
                 let mut area = 0.0f64;
                 let mut largo = 0.0f64;

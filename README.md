@@ -2,7 +2,7 @@
 
 Un motor que dibuja PDF, escrito desde cero en Rust. No usa MuPDF, PDFium ni ninguna otra librería: la descompresión, las fuentes, las funciones PostScript y el rasterizador están en este repo.
 
-Lo hicimos para la [PDF arena](https://github.com/devruso-php-caca/pdf-arena), una competición de lectores con PDF válidos pero absurdos: un millón de páginas, 36 millones de triángulos, una imagen de 46.341 × 46.341 píxeles.
+Lo hicimos para la [PDF arena](https://github.com/devruso-php-caca/pdf-arena), una competición de lectores de PDFs hechos por autistas de X tech España. Los PDF de prueba son válidos pero absurdos: un millón de páginas, 36 millones de triángulos, una imagen de 46.341 × 46.341 píxeles.
 
 ## Uso
 

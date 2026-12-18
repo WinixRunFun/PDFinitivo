@@ -1,19 +1,20 @@
 name: pruebas
 on:
   push:
-    branches: [prueba-mac]
+    branches: [prueba-arm]
 permissions:
   contents: read
 jobs:
   tests:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: rustc -vV; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+      - run: rustc -vV; lscpu | head -20; free -g
+      - run: rustup target add aarch64-apple-darwin && cargo check --release --locked -p pdfinitivo-arena --target aarch64-apple-darwin
       - run: cargo test --release --locked --no-fail-fast
   arena:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -30,7 +31,7 @@ jobs:
           git clone -q https://github.com/devruso-php-caca/pdf-arena.git arena
           cd arena
           git apply ../.github/alta.patch
-          sed -i '' "s/'--tag', 'v0.1.0'/'--rev', '$GITHUB_SHA'/" medir/arena.py
+          sed -i "s/'--tag', 'v0.1.0'/'--rev', '$GITHUB_SHA'/" medir/arena.py
           python3 medir/arena.py compilar
           test -x lectores/bin/pdfinitivo
       - name: generar

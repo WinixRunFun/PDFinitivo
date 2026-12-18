@@ -707,9 +707,12 @@ impl<'r> Franja<'r> {
         let alfa = comp.alfa;
         let modo = comp.modo;
         self.factor.resize(rw, 0.0);
-        if let Fuente::Pintor(_) = fuente {
-            self.fila_src.resize(rw, [0.0; 4]);
-        }
+        // Filas del pintor ya calculadas: `bloque.0..bloque.1`, seguidas en `fila_src`.
+        let por_bloque = match fuente {
+            Fuente::Pintor(p) => p.filas_por_bloque(rw).max(1),
+            Fuente::Color(_) => 1,
+        };
+        let mut bloque = (0usize, 0usize);
         let recorte = self.recortes.last();
         let capa = self.capas.last_mut().unwrap();
         for yy in 0..rh {
@@ -757,13 +760,18 @@ impl<'r> Franja<'r> {
                     }
                 }
                 Fuente::Pintor(p) => {
-                    p.fila(c[1] + yy as i32, c[0], &mut self.fila_src[..rw]);
+                    if yy >= bloque.1 {
+                        bloque = (yy, yy + por_bloque.min(rh - yy));
+                        self.fila_src.resize((bloque.1 - yy) * rw, [0.0; 4]);
+                        p.bloque(c[1] + yy as i32, c[0], rw, &mut self.fila_src);
+                    }
+                    let src = &self.fila_src[(yy - bloque.0) * rw..][..rw];
                     for xx in 0..rw {
                         let k = self.factor[xx];
                         if k <= 0.0 {
                             continue;
                         }
-                        let s = self.fila_src[xx];
+                        let s = src[xx];
                         componer(modo, &mut fila[xx], [s[0] * k, s[1] * k, s[2] * k, s[3] * k]);
                     }
                 }

@@ -98,22 +98,108 @@ fn a_i32(x: f64) -> i32 {
     a_entero(x) as i32
 }
 
+// Seno y coseno en grados, sin llamar a la biblioteca del sistema: mismas operaciones en
+// todas las plataformas y sin saltos, para que un bucle sobre un lote se vectorice.
+//
+// La reducción se hace en grados, donde es exacta: `x - 360k` y `r - 90q` no redondean. Queda
+// un ángulo `d` con |d| <= 45, y sin(x) es ±sin(d) o ±cos(d) según el cuadrante `q`. Solo
+// entonces se pasa a radianes (un redondeo) y se evalúan los polinomios de fdlibm para
+// [-pi/4, pi/4]. Los múltiplos de 90 dan exactamente 0, 1 y -1.
+
+/// Por debajo de esto, `x * (1/360)` redondeado a entero con [`entero_cercano`] es fiable.
+const GRADOS_DIRECTO: f64 = 1125899906842624.0; // 2^50
+const MAGIA: f64 = 6755399441055744.0; // 1.5 * 2^52
+
+/// Entero más cercano, para |t| < 2^51. Solo sumas: se vectoriza en cualquier CPU.
+#[inline(always)]
+fn entero_cercano(t: f64) -> f64 {
+    (t + MAGIA) - MAGIA
+}
+
+/// Ángulo equivalente a `x` en [-180, 180] (salvo un redondeo de `k` en el borde), exacto.
+/// Requiere |x| < 2^50.
+#[inline(always)]
+fn reducir_360(x: f64) -> f64 {
+    x - entero_cercano(x * (1.0 / 360.0)) * 360.0
+}
+
+/// sin(y) para |y| <= pi/4 (más un margen mínimo). Polinomio de fdlibm (`__kernel_sin`).
+#[inline(always)]
+fn nucleo_seno(y: f64) -> f64 {
+    const S1: f64 = -1.66666666666666324348e-01;
+    const S2: f64 = 8.33333333332248946124e-03;
+    const S3: f64 = -1.98412698298579493134e-04;
+    const S4: f64 = 2.75573137070700676789e-06;
+    const S5: f64 = -2.50507602534068634195e-08;
+    const S6: f64 = 1.58969099521155010221e-10;
+    let z = y * y;
+    let w = z * z;
+    let r = S2 + z * (S3 + z * S4) + z * w * (S5 + z * S6);
+    let v = z * y;
+    y + v * (S1 + z * r)
+}
+
+/// cos(y) para |y| <= pi/4 (más un margen mínimo). Polinomio de fdlibm (`__kernel_cos`).
+#[inline(always)]
+fn nucleo_coseno(y: f64) -> f64 {
+    const C1: f64 = 4.16666666666666019037e-02;
+    const C2: f64 = -1.38888888888741095749e-03;
+    const C3: f64 = 2.48015872894767294178e-05;
+    const C4: f64 = -2.75573143513906633035e-07;
+    const C5: f64 = 2.08757232129817482790e-09;
+    const C6: f64 = -1.13596475577881948265e-11;
+    let z = y * y;
+    let w = z * z;
+    let r = z * (C1 + z * (C2 + z * C3)) + w * w * (C4 + z * (C5 + z * C6));
+    let hz = 0.5 * z;
+    let u = 1.0 - hz;
+    u + (((1.0 - u) - hz) + z * r)
+}
+
+/// (sin d, cos d, cuadrante) de un ángulo ya reducido a [-180, 180]: `r = 90 q + d`.
+#[inline(always)]
+fn cuadrante(r: f64) -> (f64, f64, f64) {
+    let q = entero_cercano(r * (1.0 / 90.0));
+    let y = (r - q * 90.0) * (std::f64::consts::PI / 180.0);
+    (nucleo_seno(y), nucleo_coseno(y), q)
+}
+
+/// Seno en grados para |x| < 2^50. Sin saltos.
+#[inline(always)]
+pub fn seno_grados_directo(x: f64) -> f64 {
+    let (s, c, q) = cuadrante(reducir_360(x));
+    // q: 0 → s, 1 → c, 2 y -2 → -s, -1 → -c.
+    let v = if q == 1.0 || q == -1.0 { c } else { s };
+    let v = if q < 0.0 || q == 2.0 { -v } else { v };
+    // Un cero sale siempre positivo.
+    v + 0.0
+}
+
+/// Coseno en grados para |x| < 2^50. Sin saltos.
+#[inline(always)]
+pub fn coseno_grados_directo(x: f64) -> f64 {
+    let (s, c, q) = cuadrante(reducir_360(x));
+    // q: 0 → c, 1 → -s, 2 y -2 → -c, -1 → s.
+    let v = if q == 1.0 || q == -1.0 { s } else { c };
+    let v = if q >= 1.0 || q == -2.0 { -v } else { v };
+    v + 0.0
+}
+
+/// Vale el camino directo (finito y por debajo de 2^50).
+#[inline(always)]
+pub fn grados_directo(x: f64) -> bool {
+    x.abs() < GRADOS_DIRECTO
+}
+
 #[inline]
 pub fn seno_grados(x: f64) -> f64 {
-    let r = x % 360.0;
-    if r == 0.0 || r == 180.0 || r == -180.0 {
-        return 0.0;
-    }
-    r.to_radians().sin()
+    // El resto de la división es exacto; deja un ángulo pequeño para el camino directo.
+    seno_grados_directo(if grados_directo(x) { x } else { x % 360.0 })
 }
 
 #[inline]
 pub fn coseno_grados(x: f64) -> f64 {
-    let r = x % 360.0;
-    if r == 90.0 || r == 270.0 || r == -90.0 || r == -270.0 {
-        return 0.0;
-    }
-    r.to_radians().cos()
+    coseno_grados_directo(if grados_directo(x) { x } else { x % 360.0 })
 }
 
 /// `round` de PostScript: al entero más cercano; en el empate, el mayor.
@@ -209,5 +295,104 @@ pub fn op2(o: Op2, x: f64, y: f64) -> f64 {
             b(!r.is_finite() && x.is_finite() && y.is_finite())
         }
         Op2::ErrAtan => b(x == 0.0 && y == 0.0),
+    }
+}
+
+#[cfg(test)]
+mod pruebas_trig {
+    use super::*;
+
+    fn ulp(x: f64) -> f64 {
+        let x = x.abs().max(f64::MIN_POSITIVE);
+        f64::from_bits(x.to_bits() + 1) - x
+    }
+
+    struct Azar(u64);
+    impl Azar {
+        fn sig(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        /// Uniforme en [-1, 1).
+        fn unidad(&mut self) -> f64 {
+            (self.sig() >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        }
+    }
+
+    #[test]
+    fn multiplos_de_90_exactos() {
+        // Vueltas pequeñas, grandes, y más allá del camino directo (2^50).
+        for vueltas in [0.0, 1.0, -1.0, 7.0, -13.0, 1e6, -1e9, 3e12, 1048576.0 * 1048576.0 * 4096.0, -1e17] {
+            let b: f64 = vueltas * 360.0;
+            for (k, (s, c)) in [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)].into_iter().enumerate() {
+                let x = b + 90.0 * k as f64;
+                if (x - b) != 90.0 * k as f64 {
+                    continue; // a esa magnitud los 90 grados ya no se representan
+                }
+                assert_eq!(seno_grados(x).to_bits(), f64::to_bits(s), "sin {x}");
+                assert_eq!(coseno_grados(x).to_bits(), f64::to_bits(c), "cos {x}");
+                // Y hacia atrás.
+                let x = b - 90.0 * k as f64;
+                let s2 = if s == 0.0 { 0.0 } else { -s };
+                assert_eq!(seno_grados(x).to_bits(), f64::to_bits(s2), "sin {x}");
+                assert_eq!(coseno_grados(x).to_bits(), f64::to_bits(c), "cos {x}");
+            }
+        }
+        assert_eq!(seno_grados(-0.0).to_bits(), 0.0f64.to_bits());
+        assert!((seno_grados(30.0) - 0.5).abs() <= 1.2e-16 && (coseno_grados(60.0) - 0.5).abs() <= 1.2e-16);
+        assert!(seno_grados(f64::NAN).is_nan() && seno_grados(f64::INFINITY).is_nan() && coseno_grados(f64::NEG_INFINITY).is_nan());
+    }
+
+    #[test]
+    fn los_polinomios_estan_a_un_ulp_de_la_biblioteca() {
+        let mut g = Azar(0x1234_5678_9abc_def1);
+        for i in 0..2_000_000 {
+            // Todo el intervalo y, cada tres, cerca de cero.
+            let y = g.unidad() * std::f64::consts::FRAC_PI_4 * if i % 3 == 0 { 1e-3 } else { 1.0 };
+            let (s, c) = (nucleo_seno(y), nucleo_coseno(y));
+            assert!((s - y.sin()).abs() <= ulp(s), "sin {y}: {s} frente a {}", y.sin());
+            assert!((c - y.cos()).abs() <= ulp(c), "cos {y}: {c} frente a {}", y.cos());
+        }
+    }
+
+    #[test]
+    fn coincide_con_la_definicion_en_cualquier_cuadrante() {
+        // La definición pasa el ángulo entero a radianes, y ese redondeo pesa hasta
+        // ulp(2 pi) en el resultado: de ahí la tolerancia.
+        let mut g = Azar(0xfeed_beef_0bad_cafe);
+        for i in 0..2_000_000 {
+            let escala = [1.0, 360.0, 721.0, 32000.0, 1e9, 1e15, 1e18][i % 7];
+            let x = g.unidad() * escala;
+            let r = (x % 360.0).to_radians();
+            assert!((seno_grados(x) - r.sin()).abs() <= 1e-15, "sin {x}");
+            assert!((coseno_grados(x) - r.cos()).abs() <= 1e-15, "cos {x}");
+            // Simetrías exactas.
+            assert_eq!(seno_grados(-x).to_bits(), (-seno_grados(x) + 0.0).to_bits());
+            assert_eq!(coseno_grados(-x).to_bits(), coseno_grados(x).to_bits());
+            if grados_directo(x) {
+                assert_eq!(seno_grados(x).to_bits(), seno_grados_directo(x).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn la_reduccion_es_exacta_en_los_bordes() {
+        // Justo alrededor de 180 y de los medios cuadrantes, donde el entero más cercano
+        // puede caer a cualquiera de los dos lados.
+        for base in [45.0f64, 135.0, 180.0, 225.0, 315.0, 540.0, 16000.0 * 0.3, 360.0 * 12345.0 + 180.0] {
+            let mut x = base;
+            for _ in 0..200 {
+                x = f64::from_bits(x.to_bits() - 1);
+            }
+            for _ in 0..400 {
+                let r = (x % 360.0).to_radians();
+                assert!((seno_grados(x) - r.sin()).abs() <= 1e-15, "sin {x}");
+                assert!((coseno_grados(x) - r.cos()).abs() <= 1e-15, "cos {x}");
+                assert!((seno_grados(-x) + seno_grados(x)).abs() == 0.0);
+                x = f64::from_bits(x.to_bits() + 1);
+            }
+        }
     }
 }

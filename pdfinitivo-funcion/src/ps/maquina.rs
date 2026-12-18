@@ -272,6 +272,19 @@ macro_rules! nucleos {
                     Op1::NotB => b!(|x: f64| if x == 0.0 { 1.0 } else { 0.0 }),
                     Op1::ErrRaiz => b!(|x: f64| if x < 0.0 { 1.0 } else { 0.0 }),
                     Op1::ErrLog => b!(|x: f64| if x <= 0.0 { 1.0 } else { 0.0 }),
+                    // Si todo el lote admite el camino directo (lo normal), el bucle no tiene
+                    // saltos ni llamadas y se vectoriza. El resultado es el de `ops::op1`.
+                    Op1::Sin | Op1::Cos => {
+                        let mut directo = true;
+                        for i in 0..n {
+                            directo &= ops::grados_directo(x[i]);
+                        }
+                        match (directo, o) {
+                            (true, Op1::Sin) => b!(|x: f64| ops::seno_grados_directo(x)),
+                            (true, _) => b!(|x: f64| ops::coseno_grados_directo(x)),
+                            _ => b!(|x: f64| ops::op1(o, x)),
+                        }
+                    }
                     _ => b!(|x: f64| ops::op1(o, x)),
                 }
             }

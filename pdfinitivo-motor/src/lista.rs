@@ -54,6 +54,17 @@ impl Modo {
 /// `x0..x0+out.len()`, muestreando en los centros de píxel.
 pub trait Pintor: Send + Sync {
     fn fila(&self, y: i32, x0: i32, out: &mut [[f32; 4]]);
+    /// Filas de `ancho` píxeles que conviene pedir juntas con [`Pintor::bloque`].
+    fn filas_por_bloque(&self, _ancho: usize) -> usize {
+        1
+    }
+    /// Varias filas consecutivas desde `y`, una tras otra en `out` (`ancho` píxeles cada una).
+    /// Da lo mismo que llamar a `fila` para cada una.
+    fn bloque(&self, y: i32, x0: i32, ancho: usize, out: &mut [[f32; 4]]) {
+        for (k, f) in out.chunks_mut(ancho.max(1)).enumerate() {
+            self.fila(y + k as i32, x0, f);
+        }
+    }
     /// ¿Es opaco en todas partes? (permite atajos)
     fn opaco(&self) -> bool {
         false

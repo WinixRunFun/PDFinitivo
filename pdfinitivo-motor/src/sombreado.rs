@@ -171,16 +171,32 @@ struct PorFuncion {
     espacio: Espacio,
 }
 
+/// Puntos que se evalúan juntos en un sombreado por función.
+const PUNTOS_POR_BLOQUE: usize = 4096;
+
 impl Pintor for PorFuncion {
     fn fila(&self, y: i32, x0: i32, out: &mut [[f32; 4]]) {
+        let ancho = out.len();
+        self.bloque(y, x0, ancho, out);
+    }
+
+    // Una función con bucles tarda distinto en cada punto. Con muchos puntos a la vez, los
+    // que acaban pronto dejan su sitio a otros y el evaluador trabaja siempre a lote lleno.
+    fn filas_por_bloque(&self, ancho: usize) -> usize {
+        (PUNTOS_POR_BLOQUE / ancho.max(1)).clamp(1, 64)
+    }
+
+    fn bloque(&self, y: i32, x0: i32, ancho: usize, out: &mut [[f32; 4]]) {
         let n = out.len();
         let mut xs = Vec::with_capacity(n * 2);
-        let (mut px, mut py) = self.inv.aplicar(x0 as f64 + 0.5, y as f64 + 0.5);
-        for _ in 0..n {
-            xs.push(px);
-            xs.push(py);
-            px += self.inv.a;
-            py += self.inv.b;
+        for k in 0..n.div_ceil(ancho.max(1)) {
+            let (mut px, mut py) = self.inv.aplicar(x0 as f64 + 0.5, (y + k as i32) as f64 + 0.5);
+            for _ in 0..ancho.min(n - k * ancho) {
+                xs.push(px);
+                xs.push(py);
+                px += self.inv.a;
+                py += self.inv.b;
+            }
         }
         let m = self.func.salidas().max(1);
         let mut ys = vec![0.0; n * m];

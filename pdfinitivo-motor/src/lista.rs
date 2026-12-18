@@ -1,0 +1,124 @@
+//! Lista de visualización: lo que el intérprete produce y el compositor dibuja por franjas.
+//!
+//! Todo se reduce a «cobertura × fuente»: una forma da la cobertura (relleno, trazo, recorte de una
+//! imagen o de un sombreado) y la fuente da el color de cada píxel (color liso, sombreado,
+//! imagen, patrón o textura).
+
+use crate::raster::{Forma, Regla};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Modo {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl Modo {
+    pub fn de_nombre(n: &[u8]) -> Modo {
+        match n {
+            b"Multiply" => Modo::Multiply,
+            b"Screen" => Modo::Screen,
+            b"Overlay" => Modo::Overlay,
+            b"Darken" => Modo::Darken,
+            b"Lighten" => Modo::Lighten,
+            b"ColorDodge" => Modo::ColorDodge,
+            b"ColorBurn" => Modo::ColorBurn,
+            b"HardLight" => Modo::HardLight,
+            b"SoftLight" => Modo::SoftLight,
+            b"Difference" => Modo::Difference,
+            b"Exclusion" => Modo::Exclusion,
+            b"Hue" => Modo::Hue,
+            b"Saturation" => Modo::Saturation,
+            b"Color" => Modo::Color,
+            b"Luminosity" => Modo::Luminosity,
+            _ => Modo::Normal,
+        }
+    }
+}
+
+/// Fuente de color por píxel: rellena `out` (premultiplicado RGBA) para la fila `y`, píxeles
+/// `x0..x0+out.len()`, muestreando en los centros de píxel.
+pub trait Pintor: Send + Sync {
+    fn fila(&self, y: i32, x0: i32, out: &mut [[f32; 4]]);
+    /// ¿Es opaco en todas partes? (permite atajos)
+    fn opaco(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone)]
+pub enum Fuente {
+    /// RGB no premultiplicado, opaco.
+    Color([f32; 3]),
+    Pintor(Arc<dyn Pintor>),
+}
+
+/// Máscara suave: un grupo que se dibuja aparte y del que se toma la luminosidad o el alfa.
+pub struct Mascara {
+    pub lista: Lista,
+    pub luminosidad: bool,
+    /// Color de fondo (BC) ya en RGB, para luminosidad.
+    pub fondo: [f32; 3],
+    /// Función de transferencia (TR) muestreada en 256 pasos, si la hay.
+    pub transferencia: Option<Vec<f32>>,
+}
+
+#[derive(Clone)]
+pub struct Comp {
+    pub alfa: f32,
+    pub modo: Modo,
+    pub mascara: Option<Arc<Mascara>>,
+}
+
+impl Default for Comp {
+    fn default() -> Self {
+        Comp { alfa: 1.0, modo: Modo::Normal, mascara: None }
+    }
+}
+
+/// Cómo convertir la acumulación de una forma en cobertura.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Cobertura {
+    /// Área exacta (la normal).
+    Area(Regla),
+    /// Muchos subcaminos finos: solapamiento independiente, 1 - Π(1 - cᵢ).
+    Estadistica,
+}
+
+pub enum Orden {
+    Pintar { forma: Arc<Forma>, cob: Cobertura, fuente: Fuente, comp: Comp },
+    /// Interseca el recorte actual con una forma. Se deshace con `FinRecorte`.
+    Recortar { forma: Arc<Forma>, regla: Regla },
+    FinRecorte,
+    /// Grupo de transparencia. `caja`: región de dispositivo que puede tocar (x0, y0, x1, y1).
+    GrupoIni { caja: [f32; 4], aislado: bool, knockout: bool },
+    /// Compone el grupo abierto con su `comp`.
+    GrupoFin { comp: Comp },
+}
+
+#[derive(Default)]
+pub struct Lista {
+    pub ordenes: Vec<Orden>,
+    pub ancho: u32,
+    pub alto: u32,
+}
+
+impl Lista {
+    pub fn new(ancho: u32, alto: u32) -> Lista {
+        Lista { ordenes: Vec::new(), ancho, alto }
+    }
+}

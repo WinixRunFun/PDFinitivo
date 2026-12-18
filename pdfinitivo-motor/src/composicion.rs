@@ -1,0 +1,584 @@
+//! Compositor: dibuja una `Lista` por franjas horizontales en paralelo.
+//!
+//! Cada franja tiene su pila de capas (grupos), su pila de recortes y su caché de máscaras suaves.
+//! Píxeles RGBA premultiplicados en f32. Fórmula general de composición (ISO 32000-1 §11.3):
+//!   co = cs·(1−αb) + cb·(1−αs) + αs·αb·B(Cb, Cs)      (c premultiplicados, C sin premultiplicar)
+//!   αo = αs + αb − αs·αb
+
+use crate::lista::*;
+use crate::raster::{Acumulador, Regla};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub type Px = [f32; 4];
+
+// Repartir tramos consecutivos y concatenarlos en el mismo orden conserva
+// incluso el orden de las sumas de área. Evita un barrido en serie de
+// decenas de millones de segmentos de un único camino.
+fn repartir(segs: &[[f32; 4]], alto: usize, nf: usize, hilos: usize) -> Vec<Vec<u32>> {
+    let tramo = segs.len().div_ceil(hilos.max(1)).max(262144).max(nf.saturating_mul(16));
+    let construir = |k: usize| {
+        let mut r = vec![Vec::new(); nf];
+        let ini = k * tramo;
+        for (i, sg) in segs[ini..].iter().take(tramo).enumerate() {
+            let (a, b) = if sg[1] < sg[3] { (sg[1], sg[3]) } else { (sg[3], sg[1]) };
+            let fa = ((a.max(0.0) as usize) / alto).min(nf - 1);
+            let fb = (((b.max(0.0) as usize) / alto) + 1).min(nf);
+            for f in &mut r[fa..fb] { f.push((ini + i) as u32); }
+        }
+        r
+    };
+    if segs.len() <= tramo { return construir(0); }
+    let partes = crate::hilos::mapear(segs.len().div_ceil(tramo), hilos, construir);
+    crate::hilos::mapear(nf, hilos, |f| {
+        let mut r = Vec::with_capacity(partes.iter().map(|p| p[f].len()).sum());
+        for p in &partes { r.extend_from_slice(&p[f]); }
+        r
+    })
+}
+
+/// Dibuja la lista. `fondo`: color opaco inicial (la página), o `None` para fondo transparente.
+pub fn renderizar(lista: &Lista, fondo: Option<[f32; 3]>, hilos: usize) -> Vec<Px> {
+    let (w, h) = (lista.ancho as usize, lista.alto as usize);
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let alto_franja = if hilos <= 1 { h } else { (h / (hilos * 2)).clamp(8, 128) };
+    let nf = h.div_ceil(alto_franja);
+    // Para una lista larga de formas pequeñas, evitar que cada franja
+    // inspeccione cada forma. Los cambios de estado siempre pasan a todas.
+    // Si hay mucho solapamiento, usar el recorrido completo para acotar memoria.
+    let mut seleccion = None;
+    if nf > 1 && lista.ordenes.len() >= 16384 {
+        let mut ids = vec![Vec::new(); nf];
+        let mut presupuesto = lista.ordenes.len().saturating_mul(4);
+        for (i, o) in lista.ordenes.iter().enumerate() {
+            let (a, b) = if let Orden::Pintar { forma, .. } = o {
+                let c = caja_entera(forma.caja);
+                let a = (c[1].max(0) as usize / alto_franja).min(nf);
+                let b = (c[3].max(0) as usize).div_ceil(alto_franja).min(nf).max(a);
+                (a, b)
+            } else { (0, nf) };
+            if b - a > presupuesto { ids.clear(); break; }
+            presupuesto -= b-a;
+            for f in &mut ids[a..b] { f.push(i); }
+        }
+        if !ids.is_empty() { seleccion = Some(ids); }
+    }
+    // Formas grandes: sus segmentos se reparten por franjas de antemano.
+    let repartos: Vec<Option<Vec<Vec<u32>>>> = lista
+        .ordenes
+        .iter()
+        .map(|o| match o {
+            Orden::Pintar { forma, .. } | Orden::Recortar { forma, .. } if forma.segs.len() >= 20_000 && nf > 1 => {
+                Some(repartir(&forma.segs, alto_franja, nf, hilos))
+            }
+            _ => None,
+        })
+        .collect();
+    let franjas = crate::hilos::mapear(nf, hilos, |i| {
+        let y0 = i * alto_franja;
+        let hb = alto_franja.min(h - y0);
+        let mut f = Franja::new(w, y0 as i32, hb);
+        f.reparto = Some((&repartos, i));
+        f.lista_raiz = lista as *const Lista;
+        f.dibujar(lista, fondo, seleccion.as_ref().map(|s| s[i].as_slice()))
+    });
+    let mut out = Vec::with_capacity(w * h);
+    for f in franjas {
+        out.extend_from_slice(&f);
+    }
+    out
+}
+
+/// Como `renderizar`, en un solo hilo y sobre una región (para máscaras dentro de una franja).
+fn renderizar_region(lista: &Lista, fondo: Option<[f32; 3]>, w: usize, y0: i32, h: usize) -> Vec<Px> {
+    let mut f = Franja::new(w, y0, h);
+    f.dibujar(lista, fondo, None)
+}
+
+struct Capa {
+    px: Vec<Px>,
+    /// Región que el grupo puede tocar, en coordenadas de la franja (x0, y0, x1, y1).
+    caja: [i32; 4],
+    /// Para grupos no aislados: copia del fondo al empezar (para quitarla al componer).
+    fondo: Option<Vec<Px>>,
+}
+
+struct Recorte {
+    m: Vec<f32>,
+    caja: [i32; 4],
+}
+
+struct Franja<'r> {
+    /// Segmentos repartidos por franja (por orden) y el índice de esta franja.
+    reparto: Option<(&'r Vec<Option<Vec<Vec<u32>>>>, usize)>,
+    lista_raiz: *const Lista,
+    w: usize,
+    y0: i32,
+    h: usize,
+    capas: Vec<Capa>,
+    recortes: Vec<Recorte>,
+    acc: Acumulador,
+    cob: Vec<f32>,
+    fila_src: Vec<Px>,
+    factor: Vec<f32>,
+    mascaras: HashMap<usize, Arc<Vec<f32>>>,
+}
+
+#[inline]
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn clip_color(c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    let mut r = c;
+    if n < 0.0 {
+        let d = l - n;
+        for v in &mut r {
+            *v = if d > 0.0 { l + (*v - l) * l / d } else { l };
+        }
+    }
+    if x > 1.0 {
+        let d = x - l;
+        for v in &mut r {
+            *v = if d > 0.0 { l + (*v - l) * (1.0 - l) / d } else { l };
+        }
+    }
+    r
+}
+
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mx = c[0].max(c[1]).max(c[2]);
+    let mn = c[0].min(c[1]).min(c[2]);
+    if mx <= mn {
+        return [0.0; 3];
+    }
+    let mut r = [0.0; 3];
+    for i in 0..3 {
+        r[i] = if c[i] == mx {
+            s
+        } else if c[i] == mn {
+            0.0
+        } else {
+            (c[i] - mn) * s / (mx - mn)
+        };
+    }
+    // Si varios comparten máximo, todos a s (lo de arriba ya lo hace).
+    r
+}
+
+#[inline]
+fn mezcla_sep(m: Modo, b: f32, s: f32) -> f32 {
+    match m {
+        Modo::Normal => s,
+        Modo::Multiply => b * s,
+        Modo::Screen => b + s - b * s,
+        Modo::Overlay => mezcla_sep(Modo::HardLight, s, b),
+        Modo::Darken => b.min(s),
+        Modo::Lighten => b.max(s),
+        Modo::ColorDodge => {
+            if b <= 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }
+        Modo::ColorBurn => {
+            if b >= 1.0 {
+                1.0
+            } else if s <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }
+        Modo::HardLight => {
+            if s <= 0.5 {
+                b * 2.0 * s
+            } else {
+                let s2 = 2.0 * s - 1.0;
+                b + s2 - b * s2
+            }
+        }
+        Modo::SoftLight => {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }
+        Modo::Difference => (b - s).abs(),
+        Modo::Exclusion => b + s - 2.0 * b * s,
+        _ => s,
+    }
+}
+
+#[inline]
+pub fn mezcla(m: Modo, b: [f32; 3], s: [f32; 3]) -> [f32; 3] {
+    match m {
+        Modo::Hue => set_lum(set_sat(s, sat(b)), lum(b)),
+        Modo::Saturation => set_lum(set_sat(b, sat(s)), lum(b)),
+        Modo::Color => set_lum(s, lum(b)),
+        Modo::Luminosity => set_lum(b, lum(s)),
+        _ => [mezcla_sep(m, b[0], s[0]), mezcla_sep(m, b[1], s[1]), mezcla_sep(m, b[2], s[2])],
+    }
+}
+
+/// Compone `s` (premultiplicado, ya escalado por cobertura y alfa) sobre `d`.
+#[inline]
+pub fn componer(m: Modo, d: &mut Px, s: Px) {
+    let sa = s[3];
+    if sa <= 0.0 {
+        return;
+    }
+    if m == Modo::Normal {
+        let k = 1.0 - sa;
+        d[0] = s[0] + d[0] * k;
+        d[1] = s[1] + d[1] * k;
+        d[2] = s[2] + d[2] * k;
+        d[3] = sa + d[3] * k;
+        return;
+    }
+    let da = d[3];
+    if da <= 0.0 {
+        *d = s;
+        return;
+    }
+    let cs = [s[0] / sa, s[1] / sa, s[2] / sa];
+    let cb = [d[0] / da, d[1] / da, d[2] / da];
+    let bl = mezcla(m, cb, cs);
+    let (k1, k2, k3) = (1.0 - da, 1.0 - sa, sa * da);
+    d[0] = s[0] * k1 + d[0] * k2 + k3 * bl[0];
+    d[1] = s[1] * k1 + d[1] * k2 + k3 * bl[1];
+    d[2] = s[2] * k1 + d[2] * k2 + k3 * bl[2];
+    d[3] = sa + da - sa * da;
+}
+
+fn caja_entera(c: [f32; 4]) -> [i32; 4] {
+    let r = |v: f32| v.clamp(-1e9, 1e9);
+    [r(c[0]).floor() as i32, r(c[1]).floor() as i32, r(c[2]).ceil() as i32, r(c[3]).ceil() as i32]
+}
+
+fn inter(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+fn vacia(c: &[i32; 4]) -> bool {
+    c[2] <= c[0] || c[3] <= c[1]
+}
+
+impl<'r> Franja<'r> {
+    fn new(w: usize, y0: i32, h: usize) -> Franja<'r> {
+        Franja {
+            reparto: None,
+            lista_raiz: std::ptr::null(),
+            w,
+            y0,
+            h,
+            capas: Vec::new(),
+            recortes: Vec::new(),
+            acc: Acumulador::default(),
+            cob: Vec::new(),
+            fila_src: Vec::new(),
+            factor: Vec::new(),
+            mascaras: HashMap::new(),
+        }
+    }
+
+    /// Caja de la franja en coordenadas de dispositivo.
+    fn caja_franja(&self) -> [i32; 4] {
+        [0, self.y0, self.w as i32, self.y0 + self.h as i32]
+    }
+
+    fn caja_recorte(&self) -> [i32; 4] {
+        match self.recortes.last() {
+            Some(r) => r.caja,
+            None => self.caja_franja(),
+        }
+    }
+
+    fn dibujar(&mut self, lista: &Lista, fondo: Option<[f32; 3]>, indices: Option<&[usize]>) -> Vec<Px> {
+        let ini = match fondo {
+            Some(c) => [c[0], c[1], c[2], 1.0],
+            None => [0.0; 4],
+        };
+        let caja = self.caja_franja();
+        self.capas.push(Capa { px: vec![ini; self.w * self.h], caja, fondo: None });
+        // Recortes que caen enteros fuera de la franja: se cuentan para saber cuándo saltar.
+        let mut saltando = 0usize;
+        for i in 0..indices.map_or(lista.ordenes.len(), |v| v.len()) {
+            let io = indices.map_or(i, |v| v[i]);
+            let o = &lista.ordenes[io];
+            let sub = match self.reparto {
+                Some((r, f)) if std::ptr::eq(lista, self.lista_raiz) => r.get(io).and_then(|x| x.as_ref()).map(|v| v[f].as_slice()),
+                _ => None,
+            };
+            match o {
+                Orden::Pintar { forma, cob, fuente, comp } => {
+                    if saltando > 0 {
+                        continue;
+                    }
+                    self.pintar(forma, sub, *cob, fuente, comp);
+                }
+                Orden::Recortar { forma, regla } => {
+                    if saltando > 0 {
+                        saltando += 1;
+                        continue;
+                    }
+                    if !self.recortar(forma, sub, *regla) {
+                        saltando = 1;
+                    }
+                }
+                Orden::FinRecorte => {
+                    if saltando > 0 {
+                        saltando -= 1;
+                        continue;
+                    }
+                    self.recortes.pop();
+                }
+                Orden::GrupoIni { caja, aislado, knockout: _ } => {
+                    if saltando > 0 {
+                        // Hay que llevar la cuenta: los grupos se cierran con GrupoFin.
+                        saltando += 1;
+                        continue;
+                    }
+                    let c = inter(inter(caja_entera(*caja), self.caja_franja()), self.caja_recorte());
+                    let base = self.capas.last().unwrap();
+                    let (px, fondo) = if *aislado {
+                        (vec![[0.0; 4]; self.w * self.h], None)
+                    } else {
+                        (base.px.clone(), Some(base.px.clone()))
+                    };
+                    self.capas.push(Capa { px, caja: c, fondo });
+                }
+                Orden::GrupoFin { comp } => {
+                    if saltando > 0 {
+                        saltando -= 1;
+                        continue;
+                    }
+                    self.cerrar_grupo(comp);
+                }
+            }
+        }
+        while self.capas.len() > 1 {
+            self.cerrar_grupo(&Comp::default());
+        }
+        self.capas.pop().unwrap().px
+    }
+
+    fn cerrar_grupo(&mut self, comp: &Comp) {
+        let g = self.capas.pop().unwrap();
+        let c = g.caja;
+        if vacia(&c) {
+            return;
+        }
+        let (w, y0) = (self.w, self.y0);
+        let mascara = comp.mascara.as_ref().map(|m| self.mascara(m));
+        let dst = self.capas.last_mut().unwrap();
+        let directo = comp.modo == Modo::Normal && comp.alfa >= 1.0 && mascara.is_none();
+        for y in c[1]..c[3] {
+            let fy = (y - y0) as usize;
+            for x in c[0]..c[2] {
+                let i = fy * w + x as usize;
+                let s = g.px[i];
+                let k = comp.alfa * mascara.as_ref().map_or(1.0, |m| m[i]);
+                if g.fondo.is_some() {
+                    // Grupo no aislado: la capa empezó con el fondo. Normal, opaco y sin máscara:
+                    // el resultado es la capa. Si no, se interpola entre fondo y resultado
+                    // (aproximación: exacta para modo Normal).
+                    if directo {
+                        dst.px[i] = s;
+                    } else {
+                        let d = &mut dst.px[i];
+                        for ch in 0..4 {
+                            d[ch] += (s[ch] - d[ch]) * k;
+                        }
+                    }
+                    continue;
+                }
+                if k <= 0.0 || s[3] <= 0.0 {
+                    continue;
+                }
+                let s = if k < 1.0 { [s[0] * k, s[1] * k, s[2] * k, s[3] * k] } else { s };
+                componer(comp.modo, &mut dst.px[i], s);
+            }
+        }
+    }
+
+    /// Calcula (o recupera) la máscara suave para esta franja.
+    fn mascara(&mut self, m: &Arc<Mascara>) -> Arc<Vec<f32>> {
+        let clave = Arc::as_ptr(m) as usize;
+        if let Some(v) = self.mascaras.get(&clave) {
+            return v.clone();
+        }
+        let fondo = if m.luminosidad { Some(m.fondo) } else { None };
+        let px = renderizar_region(&m.lista, fondo, self.w, self.y0, self.h);
+        let v: Vec<f32> = px
+            .iter()
+            .map(|p| {
+                let mut v = if m.luminosidad { lum([p[0], p[1], p[2]]) } else { p[3] };
+                v = v.clamp(0.0, 1.0);
+                if let Some(t) = &m.transferencia {
+                    v = t[((v * 255.0).round() as usize).min(255)];
+                }
+                v
+            })
+            .collect();
+        let v = Arc::new(v);
+        self.mascaras.insert(clave, v.clone());
+        v
+    }
+
+    /// Interseca el recorte. Devuelve false si queda vacío en esta franja.
+    fn recortar(&mut self, forma: &crate::raster::Forma, sub: Option<&[u32]>, regla: Regla) -> bool {
+        let previa = self.caja_recorte();
+        let c = inter(caja_entera(forma.caja), previa);
+        let (w, h) = (self.w, self.h);
+        if vacia(&c) || forma.segs.is_empty() {
+            // Recorte vacío: se apila igualmente para que FinRecorte cuadre.
+            self.recortes.push(Recorte { m: Vec::new(), caja: [0, 0, 0, 0] });
+            return true;
+        }
+        let (rw, rh) = ((c[2] - c[0]) as usize, (c[3] - c[1]) as usize);
+        self.acc.preparar(c[0], c[1], rw, rh);
+        self.acc.forma_parcial(forma, sub);
+        self.acc.cobertura(regla, &mut self.cob);
+        let mut m = vec![0.0f32; w * h];
+        let y0 = self.y0;
+        let previo = self.recortes.last();
+        for yy in 0..rh {
+            let fy = (c[1] - y0) as usize + yy;
+            for xx in 0..rw {
+                let x = c[0] as usize + xx;
+                let mut v = self.cob[yy * rw + xx];
+                if let Some(p) = previo {
+                    v *= p.m[fy * w + x];
+                }
+                m[fy * w + x] = v;
+            }
+        }
+        self.recortes.push(Recorte { m, caja: c });
+        true
+    }
+
+    fn pintar(&mut self, forma: &crate::raster::Forma, sub: Option<&[u32]>, cob: Cobertura, fuente: &Fuente, comp: &Comp) {
+        if forma.segs.is_empty() {
+            return;
+        }
+        let capa_caja = self.capas.last().unwrap().caja;
+        let c = inter(inter(caja_entera(forma.caja), self.caja_recorte()), capa_caja);
+        if vacia(&c) {
+            return;
+        }
+        let (rw, rh) = ((c[2] - c[0]) as usize, (c[3] - c[1]) as usize);
+        let t0 = std::time::Instant::now();
+        self.acc.preparar(c[0], c[1], rw, rh);
+        self.acc.forma_parcial(forma, sub);
+        let t1 = t0.elapsed();
+        let regla = match cob {
+            Cobertura::Area(r) => r,
+            Cobertura::Estadistica => Regla::Estadistica,
+        };
+        self.acc.cobertura(regla, &mut self.cob);
+        if forma.segs.len() > 100_000 && std::env::var_os("PDFINITIVO_PERF").is_some() {
+            eprintln!("franja y0={} acumular {:?} total {:?} segs_franja {}", self.y0, t1, t0.elapsed(), sub.map_or(forma.segs.len(), |s| s.len()));
+        }
+        let mascara = comp.mascara.as_ref().map(|m| self.mascara(m));
+        let w = self.w;
+        let y0 = self.y0;
+        let alfa = comp.alfa;
+        let modo = comp.modo;
+        self.factor.resize(rw, 0.0);
+        if let Fuente::Pintor(_) = fuente {
+            self.fila_src.resize(rw, [0.0; 4]);
+        }
+        let recorte = self.recortes.last();
+        let capa = self.capas.last_mut().unwrap();
+        for yy in 0..rh {
+            let fy = (c[1] - y0) as usize + yy;
+            let base = fy * w + c[0] as usize;
+            // Factor por píxel: cobertura × recorte × máscara × alfa.
+            let mut alguno = false;
+            for xx in 0..rw {
+                let mut k = self.cob[yy * rw + xx] * alfa;
+                if let Some(r) = recorte {
+                    k *= r.m[base + xx];
+                }
+                if let Some(m) = &mascara {
+                    k *= m[base + xx];
+                }
+                self.factor[xx] = k;
+                alguno |= k > 0.0;
+            }
+            if !alguno {
+                continue;
+            }
+            let fila = &mut capa.px[base..base + rw];
+            match fuente {
+                Fuente::Color(col) => {
+                    if modo == Modo::Normal {
+                        for xx in 0..rw {
+                            let k = self.factor[xx];
+                            if k <= 0.0 {
+                                continue;
+                            }
+                            let d = &mut fila[xx];
+                            let q = 1.0 - k;
+                            d[0] = col[0] * k + d[0] * q;
+                            d[1] = col[1] * k + d[1] * q;
+                            d[2] = col[2] * k + d[2] * q;
+                            d[3] = k + d[3] * q;
+                        }
+                    } else {
+                        for xx in 0..rw {
+                            let k = self.factor[xx];
+                            if k > 0.0 {
+                                componer(modo, &mut fila[xx], [col[0] * k, col[1] * k, col[2] * k, k]);
+                            }
+                        }
+                    }
+                }
+                Fuente::Pintor(p) => {
+                    p.fila(c[1] + yy as i32, c[0], &mut self.fila_src[..rw]);
+                    for xx in 0..rw {
+                        let k = self.factor[xx];
+                        if k <= 0.0 {
+                            continue;
+                        }
+                        let s = self.fila_src[xx];
+                        componer(modo, &mut fila[xx], [s[0] * k, s[1] * k, s[2] * k, s[3] * k]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// RGBA premultiplicado → RGB de 8 bits sobre blanco.
+pub fn a_rgb8(px: &[Px]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(px.len() * 3);
+    for p in px {
+        let k = 1.0 - p[3].clamp(0.0, 1.0);
+        for c in 0..3 {
+            let x = (p[c] + k).clamp(0.0, 1.0);
+            v.push((x * 255.0 + 0.5) as u8);
+        }
+    }
+    v
+}

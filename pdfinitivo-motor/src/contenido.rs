@@ -1,0 +1,1195 @@
+//! Intérprete de streams de contenido (ISO 32000-1 §8–9, §11): produce una `Lista`.
+
+use crate::color::{self, Espacio};
+use crate::composicion;
+use crate::documento::Documento;
+use crate::geom::{self, Matriz};
+use crate::lexico::{self, Lexico, CLASE};
+use crate::lista::*;
+use crate::objetos::*;
+use crate::raster::{Aplanador, Forma, Regla};
+use crate::trazo::{self, Cap, EstiloTrazo, Polilinea, Trazador, Union};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+mod lotes;
+
+pub enum Operando {
+    N(f64),
+    O(Objeto),
+}
+
+#[derive(Clone)]
+pub struct Pintura {
+    pub espacio: Espacio,
+    pub comps: Vec<f64>,
+    pub rgb: [f32; 3],
+    /// Patrón (para el espacio Pattern): objeto ya resuelto.
+    pub patron: Option<Objeto>,
+}
+
+impl Pintura {
+    fn negro() -> Pintura {
+        Pintura { espacio: Espacio::Gris, comps: vec![0.0], rgb: [0.0; 3], patron: None }
+    }
+}
+
+#[derive(Clone)]
+pub struct EstadoTexto {
+    pub fuente: Option<Arc<crate::texto::FuentePdf>>,
+    pub tam: f64,
+    pub tc: f64,
+    pub tw: f64,
+    pub tz: f64,
+    pub tl: f64,
+    pub ts: f64,
+    pub modo: i32,
+}
+
+#[derive(Clone)]
+pub struct Estado {
+    pub ctm: Matriz,
+    pub recortes: u32,
+    /// Caja (dispositivo) que contiene el recorte activo; vacía si no queda nada visible.
+    pub caja_recorte: [f32; 4],
+    pub rell: Pintura,
+    pub traz: Pintura,
+    pub trazo: EstiloTrazo,
+    pub ca: f32,
+    pub ca_traz: f32,
+    pub modo: Modo,
+    pub mascara: Option<Arc<Mascara>>,
+    pub texto: EstadoTexto,
+    pub recursos: Dic,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Seg {
+    M(f64, f64),
+    L(f64, f64),
+    C(f64, f64, f64, f64, f64, f64),
+    H,
+}
+
+/// Textura de un formulario aislado dibujado a un tamaño concreto.
+pub struct Textura {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<composicion::Px>,
+}
+
+/// Cachés compartidas por todas las páginas de un documento.
+#[derive(Default)]
+pub struct Caches {
+    pub(crate) malla: Mutex<Option<crate::sombreado::MallaReciente>>,
+    pub texturas: Mutex<HashMap<(usize, i32, [u32; 7]), Arc<Textura>>>,
+    pub fuentes: Mutex<HashMap<usize, Arc<crate::texto::FuentePdf>>>,
+}
+
+pub struct Interprete<'d> {
+    pub doc: &'d Documento,
+    pub caches: &'d Caches,
+    pub lista: Lista,
+    pub lienzo: [f64; 4],
+    pub est: Estado,
+    pila: Vec<Estado>,
+    camino: Vec<Seg>,
+    actual: (f64, f64),
+    inicio: (f64, f64),
+    recorte_pend: Option<Regla>,
+    pub prof: u32,
+    /// CTM base del stream actual (para patrones).
+    pub ctm_base: Matriz,
+    // Texto
+    pub tm: Matriz,
+    pub tlm: Matriz,
+    pub en_texto: bool,
+    /// Recorte por texto pendiente (modos 4–7).
+    pub recorte_texto: Option<crate::raster::Forma>,
+    ultima_fuente: Option<(Dic, Nombre, Arc<crate::texto::FuentePdf>)>,
+    mascaras: HashMap<(usize, [i64; 6]), Arc<Mascara>>,
+    pub hilos: usize,
+}
+
+const MAX_PROF: u32 = 48;
+
+fn q(v: f64) -> i64 {
+    (v * 4096.0).round() as i64
+}
+
+impl<'d> Interprete<'d> {
+    pub fn new(doc: &'d Documento, caches: &'d Caches, ancho: u32, alto: u32, ctm: Matriz, recursos: Dic) -> Self {
+        let est = Estado {
+            ctm,
+            recortes: 0,
+            caja_recorte: [-1.0, -1.0, ancho as f32 + 1.0, alto as f32 + 1.0],
+            rell: Pintura::negro(),
+            traz: Pintura::negro(),
+            trazo: EstiloTrazo { ancho: 1.0, cap: Cap::Plana, union: Union::Inglete, limite_inglete: 10.0, guiones: Vec::new(), fase: 0.0 },
+            ca: 1.0,
+            ca_traz: 1.0,
+            modo: Modo::Normal,
+            mascara: None,
+            texto: EstadoTexto { fuente: None, tam: 0.0, tc: 0.0, tw: 0.0, tz: 1.0, tl: 0.0, ts: 0.0, modo: 0 },
+            recursos,
+        };
+        Interprete {
+            doc,
+            caches,
+            lista: Lista::new(ancho, alto),
+            lienzo: [-1.0, -1.0, ancho as f64 + 1.0, alto as f64 + 1.0],
+            est,
+            pila: Vec::new(),
+            camino: Vec::new(),
+            actual: (0.0, 0.0),
+            inicio: (0.0, 0.0),
+            recorte_pend: None,
+            prof: 0,
+            ctm_base: ctm,
+            tm: Matriz::ID,
+            tlm: Matriz::ID,
+            en_texto: false,
+            recorte_texto: None,
+            ultima_fuente: None,
+            mascaras: HashMap::new(),
+            hilos: crate::hilos::num_hilos(),
+        }
+    }
+
+    /// Ejecuta un stream de contenido (o varios ya unidos).
+    pub fn ejecutar(&mut self, d: &[u8]) {
+        let mut l = Lexico::new(d, 0);
+        let mut ops: Vec<Operando> = Vec::with_capacity(16);
+        let n = d.len();
+        loop {
+            l.saltar_blancos();
+            if l.p >= n {
+                break;
+            }
+            let c = d[l.p];
+            match c {
+                b'0'..=b'9' | b'-' | b'+' | b'.' => {
+                    let ini = l.p;
+                    let mut p = l.p + 1;
+                    while p < n && CLASE[d[p] as usize] == 0 {
+                        p += 1;
+                    }
+                    l.p = p;
+                    match lexico::numero(&d[ini..p]) {
+                        Some(lexico::Token::Entero(i)) => ops.push(Operando::N(i as f64)),
+                        Some(lexico::Token::Real(r)) => ops.push(Operando::N(r)),
+                        _ => ops.push(Operando::N(0.0)),
+                    }
+                }
+                b'/' => {
+                    l.p += 1;
+                    let nm = l.nombre();
+                    ops.push(Operando::O(Objeto::Nombre(nm)));
+                }
+                b'(' | b'<' | b'[' => match l.objeto() {
+                    Some(o) => ops.push(Operando::O(o)),
+                    None => l.p += 1,
+                },
+                b']' | b'>' | b')' | b'{' | b'}' => l.p += 1,
+                _ => {
+                    let ini = l.p;
+                    let mut p = l.p;
+                    while p < n && CLASE[d[p] as usize] == 0 {
+                        p += 1;
+                    }
+                    if p == ini {
+                        l.p += 1;
+                        continue;
+                    }
+                    l.p = p;
+                    let kw = &d[ini..p];
+                    if kw == b"BI" {
+                        self.imagen_en_linea(&mut l);
+                    } else {
+                        self.operador(kw, &ops);
+                    }
+                    ops.clear();
+                }
+            }
+        }
+    }
+
+    fn operador(&mut self, kw: &[u8], ops: &[Operando]) {
+        let n = |i: usize| -> f64 {
+            match ops.get(i) {
+                Some(Operando::N(v)) => *v,
+                _ => 0.0,
+            }
+        };
+        let nums = || -> Vec<f64> { ops.iter().filter_map(|o| if let Operando::N(v) = o { Some(*v) } else { None }).collect() };
+        let nombre = |i: usize| -> Option<&[u8]> {
+            match ops.get(i) {
+                Some(Operando::O(o)) => o.nombre(),
+                _ => None,
+            }
+        };
+        match kw {
+            // Estado gráfico
+            b"q" => {
+                if self.pila.len() < 4096 {
+                    let mut e = self.est.clone();
+                    e.recortes = 0;
+                    self.pila.push(std::mem::replace(&mut self.est, e));
+                }
+            }
+            b"Q" => self.restaurar(),
+            b"cm" => {
+                if ops.len() >= 6 {
+                    let m = Matriz::new(n(0), n(1), n(2), n(3), n(4), n(5));
+                    if m.es_finita() {
+                        self.est.ctm = m.por(&self.est.ctm);
+                    }
+                }
+            }
+            b"w" => self.est.trazo.ancho = n(0).abs(),
+            b"J" => {
+                self.est.trazo.cap = match n(0) as i32 {
+                    1 => Cap::Redonda,
+                    2 => Cap::Cuadrada,
+                    _ => Cap::Plana,
+                }
+            }
+            b"j" => {
+                self.est.trazo.union = match n(0) as i32 {
+                    1 => Union::Redonda,
+                    2 => Union::Bisel,
+                    _ => Union::Inglete,
+                }
+            }
+            b"M" => self.est.trazo.limite_inglete = n(0).max(1.0),
+            b"d" => {
+                if let Some(Operando::O(o)) = ops.first() {
+                    self.est.trazo.guiones = o.lista().map(|l| l.iter().filter_map(|x| x.num()).map(|v| v.abs()).collect()).unwrap_or_default();
+                    self.est.trazo.fase = n(1);
+                }
+            }
+            b"ri" | b"i" => {}
+            b"gs" => {
+                if let Some(nm) = nombre(0) {
+                    self.extgstate(nm);
+                }
+            }
+            // Caminos
+            b"m" => {
+                self.camino.push(Seg::M(n(0), n(1)));
+                self.actual = (n(0), n(1));
+                self.inicio = self.actual;
+            }
+            b"l" => {
+                self.camino.push(Seg::L(n(0), n(1)));
+                self.actual = (n(0), n(1));
+            }
+            b"c" => {
+                self.camino.push(Seg::C(n(0), n(1), n(2), n(3), n(4), n(5)));
+                self.actual = (n(4), n(5));
+            }
+            b"v" => {
+                let (x0, y0) = self.actual;
+                self.camino.push(Seg::C(x0, y0, n(0), n(1), n(2), n(3)));
+                self.actual = (n(2), n(3));
+            }
+            b"y" => {
+                self.camino.push(Seg::C(n(0), n(1), n(2), n(3), n(2), n(3)));
+                self.actual = (n(2), n(3));
+            }
+            b"h" => {
+                self.camino.push(Seg::H);
+                self.actual = self.inicio;
+            }
+            b"re" => {
+                let (x, y, w, h) = (n(0), n(1), n(2), n(3));
+                self.camino.push(Seg::M(x, y));
+                self.camino.push(Seg::L(x + w, y));
+                self.camino.push(Seg::L(x + w, y + h));
+                self.camino.push(Seg::L(x, y + h));
+                self.camino.push(Seg::H);
+                self.actual = (x, y);
+                self.inicio = (x, y);
+            }
+            // Pintado
+            b"S" => self.pintar(false, None, true),
+            b"s" => {
+                self.camino.push(Seg::H);
+                self.pintar(false, None, true)
+            }
+            b"f" | b"F" => self.pintar(true, Some(Regla::NoNula), false),
+            b"f*" => self.pintar(true, Some(Regla::ParImpar), false),
+            b"B" => self.pintar(true, Some(Regla::NoNula), true),
+            b"B*" => self.pintar(true, Some(Regla::ParImpar), true),
+            b"b" => {
+                self.camino.push(Seg::H);
+                self.pintar(true, Some(Regla::NoNula), true)
+            }
+            b"b*" => {
+                self.camino.push(Seg::H);
+                self.pintar(true, Some(Regla::ParImpar), true)
+            }
+            b"n" => self.pintar(false, None, false),
+            b"W" => self.recorte_pend = Some(Regla::NoNula),
+            b"W*" => self.recorte_pend = Some(Regla::ParImpar),
+            // Color
+            b"CS" | b"cs" => {
+                if let Some(Operando::O(o)) = ops.first() {
+                    let e = color::cargar(self.doc, o, &self.est.recursos, 0);
+                    let comps = e.inicial();
+                    let rgb = e.a_rgb(&comps);
+                    let p = Pintura { espacio: e, comps, rgb, patron: None };
+                    if kw == b"CS" {
+                        self.est.traz = p;
+                    } else {
+                        self.est.rell = p;
+                    }
+                }
+            }
+            b"SC" | b"SCN" | b"sc" | b"scn" => {
+                let trazo = kw[0] == b'S';
+                let v = nums();
+                let patron = ops.last().and_then(|o| if let Operando::O(o) = o { o.nombre().map(|x| x.to_vec()) } else { None });
+                let patron = patron.and_then(|nm| {
+                    let pats = self.doc.get(&self.est.recursos, b"Pattern");
+                    pats.dic().and_then(|d| d.get(&nm)).map(|o| self.doc.resolver(o))
+                });
+                if std::env::var_os("PDFINITIVO_TRAZA_PAT").is_some() {
+                    eprintln!("scn {:?} -> {:?}", ops.last().map(|o| if let Operando::O(o) = o { o.nombre().map(|x| String::from_utf8_lossy(x).into_owned()) } else { None }), patron.as_ref().and_then(|p| p.stream().and_then(|s| s.origen)));
+                }
+                let p = if trazo { &mut self.est.traz } else { &mut self.est.rell };
+                if !v.is_empty() {
+                    p.comps = v;
+                    p.rgb = p.espacio.a_rgb(&p.comps);
+                }
+                p.patron = patron;
+            }
+            b"G" | b"g" => {
+                let p = Pintura { espacio: Espacio::Gris, comps: vec![n(0)], rgb: Espacio::Gris.a_rgb(&[n(0)]), patron: None };
+                if kw == b"G" {
+                    self.est.traz = p
+                } else {
+                    self.est.rell = p
+                }
+            }
+            b"RG" | b"rg" => {
+                let c = vec![n(0), n(1), n(2)];
+                let p = Pintura { espacio: Espacio::Rgb, rgb: Espacio::Rgb.a_rgb(&c), comps: c, patron: None };
+                if kw == b"RG" {
+                    self.est.traz = p
+                } else {
+                    self.est.rell = p
+                }
+            }
+            b"K" | b"k" => {
+                let c = vec![n(0), n(1), n(2), n(3)];
+                let p = Pintura { espacio: Espacio::Cmyk, rgb: Espacio::Cmyk.a_rgb(&c), comps: c, patron: None };
+                if kw == b"K" {
+                    self.est.traz = p
+                } else {
+                    self.est.rell = p
+                }
+            }
+            // XObjects, sombreados
+            b"Do" => {
+                if let Some(nm) = nombre(0) {
+                    let nm = nm.to_vec();
+                    self.xobjeto(&nm);
+                }
+            }
+            b"sh" => {
+                if let Some(nm) = nombre(0) {
+                    let nm = nm.to_vec();
+                    crate::sombreado::operador_sh(self, &nm);
+                }
+            }
+            // Texto
+            b"BT" => {
+                self.tm = Matriz::ID;
+                self.tlm = Matriz::ID;
+                self.en_texto = true;
+            }
+            b"ET" => {
+                self.en_texto = false;
+                crate::texto::fin_texto(self);
+            }
+            b"Tc" => self.est.texto.tc = n(0),
+            b"Tw" => self.est.texto.tw = n(0),
+            b"Tz" => self.est.texto.tz = n(0) / 100.0,
+            b"TL" => self.est.texto.tl = n(0),
+            b"Ts" => self.est.texto.ts = n(0),
+            b"Tr" => self.est.texto.modo = n(0) as i32,
+            b"Tf" => {
+                self.est.texto.tam = n(1);
+                if let Some(nm) = nombre(0) {
+                    if let Some((rec, nombre, f)) = &self.ultima_fuente {
+                        if Arc::ptr_eq(&rec.0, &self.est.recursos.0) && nombre.bytes() == nm {
+                            if !self.est.texto.fuente.as_ref().is_some_and(|act| Arc::ptr_eq(act, f)) {
+                                self.est.texto.fuente = Some(f.clone());
+                            }
+                            return;
+                        }
+                    }
+                    self.est.texto.fuente = crate::texto::cargar_fuente(self, nm);
+                    self.ultima_fuente = self.est.texto.fuente.as_ref()
+                        .map(|f| (self.est.recursos.clone(), Nombre::nuevo(nm), f.clone()));
+                }
+            }
+            b"Td" => {
+                self.tlm = Matriz::traslacion(n(0), n(1)).por(&self.tlm);
+                self.tm = self.tlm;
+            }
+            b"TD" => {
+                self.est.texto.tl = -n(1);
+                self.tlm = Matriz::traslacion(n(0), n(1)).por(&self.tlm);
+                self.tm = self.tlm;
+            }
+            b"Tm" => {
+                if ops.len() >= 6 {
+                    self.tlm = Matriz::new(n(0), n(1), n(2), n(3), n(4), n(5));
+                    self.tm = self.tlm;
+                }
+            }
+            b"T*" => {
+                self.tlm = Matriz::traslacion(0.0, -self.est.texto.tl).por(&self.tlm);
+                self.tm = self.tlm;
+            }
+            b"Tj" => {
+                if let Some(Operando::O(Objeto::Cadena(c))) = ops.first() {
+                    let c = c.clone();
+                    crate::texto::mostrar(self, &[crate::texto::Trozo::Texto(&c)]);
+                }
+            }
+            b"'" | b"\"" => {
+                if kw == b"\"" {
+                    self.est.texto.tw = n(0);
+                    self.est.texto.tc = n(1);
+                }
+                self.tlm = Matriz::traslacion(0.0, -self.est.texto.tl).por(&self.tlm);
+                self.tm = self.tlm;
+                if let Some(Operando::O(Objeto::Cadena(c))) = ops.last() {
+                    let c = c.clone();
+                    crate::texto::mostrar(self, &[crate::texto::Trozo::Texto(&c)]);
+                }
+            }
+            b"TJ" => {
+                if let Some(Operando::O(Objeto::Lista(l))) = ops.first() {
+                    let l = l.clone();
+                    let trozos: Vec<crate::texto::Trozo> = l
+                        .iter()
+                        .filter_map(|o| match o {
+                            Objeto::Cadena(c) => Some(crate::texto::Trozo::Texto(c)),
+                            o => o.num().map(crate::texto::Trozo::Ajuste),
+                        })
+                        .collect();
+                    crate::texto::mostrar(self, &trozos);
+                }
+            }
+            b"d0" | b"d1" => {}
+            _ => {}
+        }
+    }
+
+    pub fn restaurar(&mut self) {
+        if let Some(e) = self.pila.pop() {
+            for _ in 0..self.est.recortes {
+                self.lista.ordenes.push(Orden::FinRecorte);
+            }
+            self.est = e;
+        }
+    }
+
+    /// Forma de relleno del camino actual (CTM actual).
+    pub fn forma_relleno(&self) -> Forma {
+        let m = self.est.ctm;
+        let mut ap = Aplanador::new(self.lienzo);
+        let t = |x: f64, y: f64| m.aplicar(x, y);
+        for s in &self.camino {
+            match *s {
+                Seg::M(x, y) => {
+                    let (a, b) = t(x, y);
+                    ap.mover(a, b)
+                }
+                Seg::L(x, y) => {
+                    let (a, b) = t(x, y);
+                    ap.linea(a, b)
+                }
+                Seg::C(x1, y1, x2, y2, x3, y3) => {
+                    let (a1, b1) = t(x1, y1);
+                    let (a2, b2) = t(x2, y2);
+                    let (a3, b3) = t(x3, y3);
+                    ap.curva(a1, b1, a2, b2, a3, b3)
+                }
+                Seg::H => ap.cerrar(),
+            }
+        }
+        ap.terminar()
+    }
+
+    /// Polilíneas del camino en espacio de usuario (para trazos).
+    fn polilineas(camino: &[Seg], tol_usuario: f64) -> Vec<Polilinea> {
+        let mut v: Vec<Polilinea> = Vec::new();
+        let mut cur: Vec<(f64, f64)> = Vec::new();
+        let mut ini = (0.0, 0.0);
+        let mut ultimo = (0.0, 0.0);
+        for s in camino {
+            match *s {
+                Seg::M(x, y) => {
+                    if !cur.is_empty() {
+                        v.push(Polilinea { p: std::mem::take(&mut cur), cerrada: false });
+                    }
+                    cur.push((x, y));
+                    ini = (x, y);
+                    ultimo = (x, y);
+                }
+                Seg::L(x, y) => {
+                    if cur.is_empty() {
+                        cur.push(ultimo);
+                    }
+                    cur.push((x, y));
+                    ultimo = (x, y);
+                }
+                Seg::C(x1, y1, x2, y2, x3, y3) => {
+                    if cur.is_empty() {
+                        cur.push(ultimo);
+                    }
+                    let (x0, y0) = ultimo;
+                    let ddx = (x0 - 2.0 * x1 + x2).abs().max((x1 - 2.0 * x2 + x3).abs());
+                    let ddy = (y0 - 2.0 * y1 + y2).abs().max((y1 - 2.0 * y2 + y3).abs());
+                    let dd = (ddx * ddx + ddy * ddy).sqrt();
+                    let k = ((dd * 0.75 / tol_usuario).sqrt().ceil()).clamp(1.0, 200.0) as usize;
+                    for i in 1..=k {
+                        let t = i as f64 / k as f64;
+                        let mt = 1.0 - t;
+                        let (a, b, c, d) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
+                        cur.push((a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3));
+                    }
+                    ultimo = (x3, y3);
+                }
+                Seg::H => {
+                    if !cur.is_empty() {
+                        v.push(Polilinea { p: std::mem::take(&mut cur), cerrada: true });
+                    }
+                    ultimo = ini;
+                }
+            }
+        }
+        if !cur.is_empty() {
+            v.push(Polilinea { p: cur, cerrada: false });
+        }
+        v
+    }
+
+    /// Ejecuta `f` con el camino actual apartado (contenido anidado: celdas, glifos Type 3).
+    pub fn con_camino_limpio<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let camino = std::mem::take(&mut self.camino);
+        let (actual, inicio, pend) = (self.actual, self.inicio, self.recorte_pend.take());
+        let r = f(self);
+        self.camino = camino;
+        self.actual = actual;
+        self.inicio = inicio;
+        self.recorte_pend = pend;
+        r
+    }
+
+    /// Profundidad de la pila de estados (q).
+    pub fn nivel(&self) -> usize {
+        self.pila.len()
+    }
+
+    /// Deshace los `q` sin cerrar hasta dejar la pila en `n`.
+    pub fn cerrar_hasta(&mut self, n: usize) {
+        while self.pila.len() > n {
+            self.restaurar();
+        }
+    }
+
+    fn comp(&self, trazo: bool) -> Comp {
+        Comp { alfa: if trazo { self.est.ca_traz } else { self.est.ca }, modo: self.est.modo, mascara: self.est.mascara.clone() }
+    }
+
+    /// Pinta el camino actual. `rellenar`: regla de relleno; `trazar`: además, trazo.
+    fn pintar(&mut self, rellenar: bool, regla: Option<Regla>, trazar: bool) {
+        if rellenar && !self.camino.is_empty() {
+            let forma = self.forma_relleno();
+            if !forma.vacia() {
+                let regla = regla.unwrap_or(Regla::NoNula);
+                let cob = elegir_cobertura(&forma, regla);
+                let pint = self.est.rell.clone();
+                self.pintar_forma(Arc::new(forma), cob, &pint, false);
+            }
+        }
+        if trazar && !self.camino.is_empty() {
+            self.trazar();
+        }
+        if let Some(r) = self.recorte_pend.take() {
+            let forma = self.forma_relleno();
+            self.recortar(forma, r);
+        }
+        self.camino.clear();
+    }
+
+    pub fn recortar(&mut self, forma: Forma, regla: Regla) {
+        self.limitar_recorte(&forma);
+        self.lista.ordenes.push(Orden::Recortar { forma: Arc::new(forma), regla });
+        self.est.recortes += 1;
+    }
+
+    /// Ajusta la caja del recorte activo con una forma nueva de recorte.
+    pub fn limitar_recorte(&mut self, forma: &Forma) {
+        let c = &mut self.est.caja_recorte;
+        if forma.vacia() {
+            *c = [0.0, 0.0, 0.0, 0.0];
+        } else {
+            let f = forma.caja;
+            *c = [c[0].max(f[0]), c[1].max(f[1]), c[2].min(f[2]), c[3].min(f[3])];
+        }
+    }
+
+    /// Nada que pintar: el recorte activo no deja ver nada.
+    pub fn recorte_vacio(&self) -> bool {
+        let c = self.est.caja_recorte;
+        !(c[2] > c[0] && c[3] > c[1])
+    }
+
+    /// Caja visible de una forma (su caja dentro del recorte activo).
+    pub fn caja_visible(&self, f: &Forma) -> [f32; 4] {
+        let c = self.est.caja_recorte;
+        [c[0].max(f.caja[0]), c[1].max(f.caja[1]), c[2].min(f.caja[2]), c[3].min(f.caja[3])]
+    }
+
+    /// Pinta una forma con una pintura (color o patrón).
+    pub fn pintar_forma(&mut self, forma: Arc<Forma>, cob: Cobertura, pint: &Pintura, trazo: bool) {
+        if forma.vacia() {
+            return;
+        }
+        let v = self.caja_visible(&forma);
+        if !(v[2] > v[0] && v[3] > v[1]) {
+            return;
+        }
+        let mut comp = self.comp(trazo);
+        let fuente = if pint.espacio.es_patron() {
+            match &pint.patron {
+                Some(p) => match crate::patron::pintar_patron(self, p, pint, &forma, cob, &mut comp) {
+                    Some(f) => f,
+                    None => return,
+                },
+                None => return,
+            }
+        } else {
+            Fuente::Color(pint.rgb)
+        };
+        if let Fuente::Color(_) = fuente {
+            if comp.alfa <= 0.0 {
+                return;
+            }
+        }
+        comp.alfa = comp.alfa.clamp(0.0, 1.0);
+        self.lista.ordenes.push(Orden::Pintar { forma, cob, fuente, comp });
+    }
+
+    fn trazar(&mut self) {
+        let m = self.est.ctm;
+        let esc = m.escala_media();
+        if esc <= 0.0 || !esc.is_finite() {
+            return;
+        }
+        let tol = 0.15 / m.escala_max().max(1e-300);
+        let mut estilo = self.est.trazo.clone();
+        let mut alfa_extra = 1.0f32;
+        if self.camino.len() >= 32768 && estilo.guiones.is_empty() && self.hilos > 1 {
+            // Una M empieza un subcamino independiente. Mantener el orden de
+            // los segmentos y aplicar cobertura y alfa una única vez al final.
+            let mut inicios = vec![0];
+            let paso = (self.camino.len() / (2 * self.hilos)).max(8192);
+            let mut i = paso;
+            while i < self.camino.len() {
+                if matches!(self.camino[i], Seg::M(..)) {
+                    inicios.push(i);
+                    i += paso;
+                } else {
+                    i += 1;
+                }
+            }
+            if inicios.len() > 1 {
+                inicios.push(self.camino.len());
+                let partes = crate::hilos::mapear(inicios.len() - 1, self.hilos, |j| {
+                    let mut ap = Aplanador::new(self.lienzo);
+                    let mut tr = Trazador::new(&mut ap, m, &estilo);
+                    let camino = &self.camino[inicios[j]..inicios[j + 1]];
+                    for p in &Self::polilineas(camino, tol) {
+                        tr.polilinea(p);
+                    }
+                    ap
+                });
+                self.pintar_trazo(Aplanador::unir(partes, self.lienzo), 1.0);
+                return;
+            }
+        }
+        let mut pls = Self::polilineas(&self.camino, tol);
+        if !estilo.guiones.is_empty() {
+            let total: f64 = estilo.guiones.iter().sum();
+            let total_disp = total * esc;
+            if total <= 0.0 || estilo.guiones.iter().any(|g| *g < 0.0) {
+                // Patrón inválido: trazo continuo.
+            } else if total_disp < 1.0 / 16.0 {
+                // Periodo invisible: trazo continuo con la proporción de tinta como alfa.
+                let tinta: f64 = estilo.guiones.iter().step_by(2).sum();
+                // Las terminaciones de cada guion añaden tinta (redondas/cuadradas): se ignoran
+                // salvo si el guion es de longitud cero, que entonces es todo terminación.
+                alfa_extra = (tinta / total).clamp(0.0, 1.0) as f32;
+                if estilo.cap != Cap::Plana && tinta == 0.0 {
+                    alfa_extra = (estilo.ancho / total).min(1.0) as f32;
+                }
+                if alfa_extra <= 0.0 {
+                    return;
+                }
+                estilo.guiones.clear();
+            } else {
+                // Guiones de verdad; si son demasiados, se limita el trabajo.
+                let largo: f64 = pls.iter().map(|p| p.p.windows(2).map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt()).sum::<f64>()).sum();
+                if largo / total > 5_000_000.0 {
+                    let tinta: f64 = estilo.guiones.iter().step_by(2).sum();
+                    alfa_extra = (tinta / total).clamp(0.0, 1.0) as f32;
+                    estilo.guiones.clear();
+                } else {
+                    let mut sal = Vec::new();
+                    for p in &pls {
+                        trazo::guionar(p, &estilo.guiones, estilo.fase, &mut sal);
+                    }
+                    pls = sal;
+                    estilo.guiones.clear();
+                }
+            }
+        }
+        let mut ap = Aplanador::new(self.lienzo);
+        {
+            let mut tr = Trazador::new(&mut ap, m, &estilo);
+            for p in &pls {
+                tr.polilinea(p);
+            }
+        }
+        self.pintar_trazo(ap.terminar(), alfa_extra);
+    }
+
+    fn pintar_trazo(&mut self, forma: Forma, alfa_extra: f32) {
+        if forma.vacia() {
+            return;
+        }
+        let pint = self.est.traz.clone();
+        let ca = self.est.ca_traz;
+        self.est.ca_traz = ca * alfa_extra;
+        let cob = elegir_cobertura(&forma, Regla::NoNula);
+        self.pintar_forma(Arc::new(forma), cob, &pint, true);
+        self.est.ca_traz = ca;
+    }
+
+    fn extgstate(&mut self, nm: &[u8]) {
+        let gs = self.doc.get(&self.est.recursos, b"ExtGState");
+        let d = match gs.dic().and_then(|d| d.get(nm)).map(|o| self.doc.resolver(o)) {
+            Some(o) => match o.dic() {
+                Some(d) => d.clone(),
+                None => return,
+            },
+            None => return,
+        };
+        for (k, v) in d.iter() {
+            let v = self.doc.resolver(v);
+            match k.bytes() {
+                b"LW" => self.est.trazo.ancho = v.num().unwrap_or(1.0).abs(),
+                b"LC" => {
+                    self.est.trazo.cap = match v.entero().unwrap_or(0) {
+                        1 => Cap::Redonda,
+                        2 => Cap::Cuadrada,
+                        _ => Cap::Plana,
+                    }
+                }
+                b"LJ" => {
+                    self.est.trazo.union = match v.entero().unwrap_or(0) {
+                        1 => Union::Redonda,
+                        2 => Union::Bisel,
+                        _ => Union::Inglete,
+                    }
+                }
+                b"ML" => self.est.trazo.limite_inglete = v.num().unwrap_or(10.0).max(1.0),
+                b"D" => {
+                    if let Some(l) = v.lista() {
+                        self.est.trazo.guiones = l.first().map(|x| self.doc.resolver(x)).and_then(|x| x.lista().map(|g| g.iter().filter_map(|y| y.num()).map(f64::abs).collect())).unwrap_or_default();
+                        self.est.trazo.fase = l.get(1).and_then(|x| x.num()).unwrap_or(0.0);
+                    }
+                }
+                b"ca" => self.est.ca = v.num().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                b"CA" => self.est.ca_traz = v.num().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                b"BM" => {
+                    let n = match &v {
+                        Objeto::Lista(l) => l.first().and_then(|x| x.nombre()).map(|x| x.to_vec()),
+                        o => o.nombre().map(|x| x.to_vec()),
+                    };
+                    self.est.modo = Modo::de_nombre(n.as_deref().unwrap_or(b"Normal"));
+                }
+                b"SMask" => {
+                    self.est.mascara = match &v {
+                        Objeto::Dic(sm) => self.crear_mascara(sm),
+                        _ => None,
+                    };
+                }
+                b"Font" => {
+                    if let Some(l) = v.lista() {
+                        if let (Some(f), Some(t)) = (l.first(), l.get(1)) {
+                            self.est.texto.tam = t.num().unwrap_or(0.0);
+                            self.est.texto.fuente = crate::texto::cargar_fuente_obj(self, f);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn crear_mascara(&mut self, sm: &Dic) -> Option<Arc<Mascara>> {
+        let g = sm.get(b"G")?;
+        let gobj = self.doc.resolver(g);
+        let gs = gobj.stream()?.clone();
+        let m = self.est.ctm;
+        let clave = (Arc::as_ptr(&gs) as usize, [q(m.a), q(m.b), q(m.c), q(m.d), q(m.e), q(m.f)]);
+        if let Some(mm) = self.mascaras.get(&clave) {
+            return Some(mm.clone());
+        }
+        let luminosidad = !self.doc.get(sm, b"S").es_nombre(b"Alpha");
+        // Fondo (BC) en el espacio del grupo.
+        let grupo = self.doc.get(&gs.dic, b"Group");
+        let espacio = grupo.dic().map(|g| self.doc.get(g, b"CS")).filter(|o| !o.es_nulo()).map(|o| color::cargar(self.doc, &o, &self.est.recursos, 0)).unwrap_or(Espacio::Gris);
+        let bc = color::nums(self.doc, &self.doc.get(sm, b"BC"));
+        let fondo = if bc.is_empty() { [0.0; 3] } else { espacio.a_rgb(&bc) };
+        let transferencia = match self.doc.get(sm, b"TR") {
+            Objeto::Nulo => None,
+            o if o.es_nombre(b"Identity") => None,
+            o => crate::funciones::cargar(self.doc, &o).map(|f| {
+                (0..256)
+                    .map(|i| {
+                        let mut y = [0.0];
+                        f.evaluar(&[i as f64 / 255.0], &mut y);
+                        y[0].clamp(0.0, 1.0) as f32
+                    })
+                    .collect()
+            }),
+        };
+        // Se dibuja el grupo en una lista aparte, con el mismo lienzo y la CTM actual.
+        let mut sub = Interprete::new(self.doc, self.caches, self.lista.ancho, self.lista.alto, m, self.est.recursos.clone());
+        sub.prof = self.prof + 1;
+        sub.lienzo = self.lienzo;
+        sub.formulario(&gs, true);
+        let mm = Arc::new(Mascara { lista: sub.lista, luminosidad, fondo, transferencia });
+        self.mascaras.insert(clave, mm.clone());
+        Some(mm)
+    }
+
+    fn xobjeto(&mut self, nm: &[u8]) {
+        let xo = self.doc.get(&self.est.recursos, b"XObject");
+        let o = match xo.dic().and_then(|d| d.get(nm)).map(|o| self.doc.resolver(o)) {
+            Some(o) => o,
+            None => return,
+        };
+        let s = match o.stream() {
+            Some(s) => s.clone(),
+            None => return,
+        };
+        match self.doc.get(&s.dic, b"Subtype").nombre() {
+            Some(b"Form") => self.formulario(&s, false),
+            Some(b"Image") => crate::imagen::dibujar_xobjeto(self, &s),
+            _ => {}
+        }
+    }
+
+    /// Ejecuta un formulario. `es_mascara`: el grupo de una máscara suave (se ejecuta tal cual).
+    pub fn formulario(&mut self, s: &Arc<Stream>, es_mascara: bool) {
+        if self.prof >= MAX_PROF {
+            return;
+        }
+        let d = &s.dic;
+        let matriz = Matriz::de(&color::nums(self.doc, &self.doc.get(d, b"Matrix")));
+        let bbox = color::nums(self.doc, &self.doc.get(d, b"BBox"));
+        let bbox = if bbox.len() >= 4 { [bbox[0].min(bbox[2]), bbox[1].min(bbox[3]), bbox[0].max(bbox[2]), bbox[1].max(bbox[3])] } else { [-1e9, -1e9, 1e9, 1e9] };
+        let recursos = match self.doc.get(d, b"Resources").dic() {
+            Some(r) => r.clone(),
+            None => self.est.recursos.clone(),
+        };
+        let grupo = self.doc.get(d, b"Group");
+        let es_grupo = grupo.dic().map_or(false, |g| self.doc.get(g, b"S").es_nombre(b"Transparency"));
+        let aislado = grupo.dic().map_or(false, |g| self.doc.get(g, b"I").bool().unwrap_or(false));
+        let knockout = grupo.dic().map_or(false, |g| self.doc.get(g, b"K").bool().unwrap_or(false));
+
+        let ctm_form = matriz.por(&self.est.ctm);
+        let caja_disp = ctm_form.caja(bbox);
+        let caja_vis = geom::interseccion(caja_disp, self.lienzo);
+        if geom::caja_vacia(&caja_vis) {
+            return;
+        }
+
+        // Grupo aislado con efectos: textura cacheada (exacta: no depende del fondo).
+        if es_grupo && aislado && !es_mascara && !knockout && std::env::var_os("PDFINITIVO_SIN_TEXTURAS").is_none() {
+            if let Some(()) = self.formulario_textura(s, &matriz, bbox, &recursos) {
+                return;
+            }
+        }
+
+        // q
+        let mut e = self.est.clone();
+        e.recortes = 0;
+        self.pila.push(std::mem::replace(&mut self.est, e));
+        self.est.ctm = ctm_form;
+        self.est.recursos = recursos;
+        let base_prev = self.ctm_base;
+        self.ctm_base = ctm_form;
+        // Recorte a la BBox
+        let forma = self.forma_rect(bbox);
+        self.recortar(forma, Regla::NoNula);
+        let comp_grupo = if es_grupo { Some(self.comp(false)) } else { None };
+        if es_grupo {
+            self.lista.ordenes.push(Orden::GrupoIni { caja: [caja_vis[0] as f32, caja_vis[1] as f32, caja_vis[2] as f32, caja_vis[3] as f32], aislado: aislado || es_mascara, knockout });
+            self.est.ca = 1.0;
+            self.est.ca_traz = 1.0;
+            self.est.modo = Modo::Normal;
+            self.est.mascara = None;
+        }
+        let datos = self.doc.decodificar(s).datos;
+        let camino = std::mem::take(&mut self.camino);
+        let pila_base = self.pila.len();
+        self.prof += 1;
+        self.ejecutar(&datos);
+        self.prof -= 1;
+        // Restaurar los q que el formulario dejó abiertos.
+        while self.pila.len() > pila_base {
+            self.restaurar();
+        }
+        self.camino = camino;
+        if let Some(c) = comp_grupo {
+            // El grupo se cierra antes de deshacer su recorte.
+            self.lista.ordenes.push(Orden::GrupoFin { comp: c });
+        }
+        self.ctm_base = base_prev;
+        self.restaurar();
+    }
+
+    pub fn forma_rect(&self, r: [f64; 4]) -> Forma {
+        let m = self.est.ctm;
+        let mut ap = Aplanador::new(self.lienzo);
+        let p = [m.aplicar(r[0], r[1]), m.aplicar(r[2], r[1]), m.aplicar(r[2], r[3]), m.aplicar(r[0], r[3])];
+        ap.mover(p[0].0, p[0].1);
+        for k in 1..4 {
+            ap.linea(p[k].0, p[k].1);
+        }
+        ap.cerrar();
+        ap.terminar()
+    }
+
+    /// Dibuja un grupo aislado como textura cacheada. None si no conviene.
+    fn formulario_textura(&mut self, s: &Arc<Stream>, matriz: &Matriz, bbox: [f64; 4], recursos: &Dic) -> Option<()> {
+        let m_disp = matriz.por(&self.est.ctm);
+        let (bw, bh) = (bbox[2] - bbox[0], bbox[3] - bbox[1]);
+        if !(bw > 0.0 && bh > 0.0) || bw > 1e12 || bh > 1e12 {
+            return None;
+        }
+        let (s1, _s2) = m_disp.valores_singulares();
+        if !(s1 > 0.0) || !s1.is_finite() {
+            return None;
+        }
+        // Escala cuantizada (pasos de 2^(1/4)) y algo de sobremuestreo.
+        let sobre = 1.25;
+        let k = ((s1 * sobre).log2() * 4.0).ceil() as i32;
+        let esc = 2f64.powf(k as f64 / 4.0);
+        let (tw, th) = ((bw * esc).ceil().max(1.0), (bh * esc).ceil().max(1.0));
+        if tw * th > 4096.0 * 4096.0 || tw > 8192.0 || th > 8192.0 {
+            return None;
+        }
+        let (tw, th) = (tw as usize, th as usize);
+        // Lo que el formulario hereda y podría usar: colores y ancho de línea.
+        let clave_extra = [
+            self.est.rell.rgb[0].to_bits(),
+            self.est.rell.rgb[1].to_bits(),
+            self.est.rell.rgb[2].to_bits(),
+            self.est.traz.rgb[0].to_bits(),
+            self.est.traz.rgb[1].to_bits(),
+            self.est.traz.rgb[2].to_bits(),
+            (self.est.trazo.ancho as f32).to_bits(),
+        ];
+        let clave = (Arc::as_ptr(s) as usize, k, clave_extra);
+        let existente = self.caches.texturas.lock().unwrap().get(&clave).cloned();
+        let tex = match existente {
+            Some(t) => t,
+            None => {
+                // Espacio del formulario → píxeles de la textura (y hacia abajo).
+                let t = Matriz::new(esc, 0.0, 0.0, -esc, -bbox[0] * esc, bbox[3] * esc);
+                let mut sub = Interprete::new(self.doc, self.caches, tw as u32, th as u32, t, recursos.clone());
+                sub.prof = self.prof + 1;
+                sub.est.rell = self.est.rell.clone();
+                sub.est.traz = self.est.traz.clone();
+                sub.est.trazo = self.est.trazo.clone();
+                sub.est.texto = self.est.texto.clone();
+                sub.ctm_base = t;
+                let datos = self.doc.decodificar(s).datos;
+                sub.ejecutar(&datos);
+                while !sub.pila.is_empty() {
+                    sub.restaurar();
+                }
+                let hilos = if tw * th > 256 * 256 { self.hilos } else { 1 };
+                let px = composicion::renderizar(&sub.lista, None, hilos);
+                let tex = Arc::new(Textura { w: tw, h: th, px });
+                self.caches.texturas.lock().unwrap().insert(clave, tex.clone());
+                tex
+            }
+        };
+        // Dispositivo → textura
+        let t = Matriz::new(esc, 0.0, 0.0, -esc, -bbox[0] * esc, bbox[3] * esc);
+        let inv = m_disp.inversa()?.por(&t);
+        let forma = {
+            let mut ap = Aplanador::new(self.lienzo);
+            let p = [m_disp.aplicar(bbox[0], bbox[1]), m_disp.aplicar(bbox[2], bbox[1]), m_disp.aplicar(bbox[2], bbox[3]), m_disp.aplicar(bbox[0], bbox[3])];
+            ap.mover(p[0].0, p[0].1);
+            for k in 1..4 {
+                ap.linea(p[k].0, p[k].1);
+            }
+            ap.cerrar();
+            ap.terminar()
+        };
+        if forma.vacia() {
+            return Some(());
+        }
+        let comp = self.comp(false);
+        self.lista.ordenes.push(Orden::Pintar {
+            forma: Arc::new(forma),
+            cob: Cobertura::Area(Regla::NoNula),
+            fuente: Fuente::Pintor(Arc::new(PintorTextura { tex, inv })),
+            comp,
+        });
+        Some(())
+    }
+
+    fn imagen_en_linea(&mut self, l: &mut Lexico) {
+        // BI <pares clave valor> ID <datos> EI
+        let mut pares: Vec<(Nombre, Objeto)> = Vec::new();
+        loop {
+            l.saltar_blancos();
+            if l.p >= l.d.len() {
+                return;
+            }
+            if l.d[l.p..].starts_with(b"ID") && l.d.get(l.p + 2).map_or(true, |c| lexico::es_blanco(*c)) {
+                l.p += 2;
+                if l.p < l.d.len() && lexico::es_blanco(l.d[l.p]) {
+                    l.p += 1;
+                }
+                break;
+            }
+            match l.siguiente() {
+                lexico::Token::Nombre(k) => {
+                    let v = l.objeto().unwrap_or(Objeto::Nulo);
+                    pares.push((k, v));
+                }
+                lexico::Token::Fin => return,
+                _ => {}
+            }
+        }
+        let dic = Dic::nuevo(pares);
+        let ini = l.p;
+        // Fin: "EI" rodeado de blancos. Si se conoce el tamaño se usa como pista.
+        let mut fin = None;
+        let mut p = ini;
+        while let Some(k) = lexico::buscar(l.d, b"EI", p) {
+            let antes = k == 0 || lexico::es_blanco(l.d[k - 1]);
+            let despues = l.d.get(k + 2).map_or(true, |c| lexico::es_blanco(*c) || lexico::es_delim(*c));
+            if antes && despues {
+                fin = Some(k);
+                break;
+            }
+            p = k + 2;
+        }
+        let fin = fin.unwrap_or(l.d.len());
+        let mut datos_fin = fin;
+        if datos_fin > ini && lexico::es_blanco(l.d[datos_fin - 1]) {
+            datos_fin -= 1;
+        }
+        let datos = l.d[ini..datos_fin.max(ini)].to_vec();
+        l.p = (fin + 2).min(l.d.len());
+        let s = Arc::new(Stream { dic, datos: Datos::Propios(datos), origen: None });
+        crate::imagen::dibujar_en_linea(self, &s);
+    }
+}
+
+/// Elige la cobertura: muchos subcaminos todos finos → modelo estadístico.
+pub fn elegir_cobertura(f: &Forma, regla: Regla) -> Cobertura {
+    if regla == Regla::NoNula && f.subcaminos.len() >= 1024 {
+        // Grosor medio de los subcaminos: área de la caja / perímetro aproximado.
+        // Se decide con una muestra para no recorrerlo todo.
+        let n = f.subcaminos.len();
+        let paso = (n / 256).max(1);
+        let mut finos = 0;
+        let mut total = 0;
+        let mut i = 0;
+        while i < n {
+            let a = f.subcaminos[i] as usize;
+            let b = if i + 1 < n { f.subcaminos[i + 1] as usize } else { f.segs.len() };
+            if b > a {
+                let segs = &f.segs[a..b];
+                // Área firmada y longitud del contorno.
+                let mut area = 0.0f64;
+                let mut largo = 0.0f64;
+                for s in segs {
+                    area += (s[0] as f64) * (s[3] as f64) - (s[2] as f64) * (s[1] as f64);
+                    largo += (((s[2] - s[0]) as f64).powi(2) + ((s[3] - s[1]) as f64).powi(2)).sqrt();
+                }
+                let area = (area * 0.5).abs();
+                // Grosor medio ≈ 2·área / perímetro (exacto para tiras largas).
+                if largo > 0.0 && 2.0 * area / largo < 0.5 {
+                    finos += 1;
+                }
+                total += 1;
+            }
+            i += paso;
+        }
+        if total > 0 && finos * 10 >= total * 9 {
+            return Cobertura::Estadistica;
+        }
+    }
+    Cobertura::Area(regla)
+}
+
+/// Pinta una textura (premultiplicada) con interpolación bilineal.
+pub struct PintorTextura {
+    pub tex: Arc<Textura>,
+    /// Dispositivo → píxeles de textura.
+    pub inv: Matriz,
+}
+
+impl Pintor for PintorTextura {
+    fn fila(&self, y: i32, x0: i32, out: &mut [[f32; 4]]) {
+        let t = &self.tex;
+        let (w, h) = (t.w as isize, t.h as isize);
+        let yc = y as f64 + 0.5;
+        let (mut u, mut v) = self.inv.aplicar(x0 as f64 + 0.5, yc);
+        let (du, dv) = (self.inv.a, self.inv.b);
+        let muestra = |ix: isize, iy: isize| -> [f32; 4] {
+            if ix < 0 || iy < 0 || ix >= w || iy >= h {
+                [0.0; 4]
+            } else {
+                t.px[(iy * w + ix) as usize]
+            }
+        };
+        for o in out.iter_mut() {
+            let (fu, fv) = (u - 0.5, v - 0.5);
+            let (iu, iv) = (fu.floor(), fv.floor());
+            let (a, b) = ((fu - iu) as f32, (fv - iv) as f32);
+            let (iu, iv) = (iu as isize, iv as isize);
+            let p00 = muestra(iu, iv);
+            let p10 = muestra(iu + 1, iv);
+            let p01 = muestra(iu, iv + 1);
+            let p11 = muestra(iu + 1, iv + 1);
+            for c in 0..4 {
+                let top = p00[c] + (p10[c] - p00[c]) * a;
+                let bot = p01[c] + (p11[c] - p01[c]) * a;
+                o[c] = top + (bot - top) * b;
+            }
+            u += du;
+            v += dv;
+        }
+    }
+}

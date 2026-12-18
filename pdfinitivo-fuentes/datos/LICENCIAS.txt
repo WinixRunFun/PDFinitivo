@@ -1,0 +1,31 @@
+Datos de terceros incluidos en pdfinitivo-fuentes
+===========================================
+
+liberation/  Liberation Fonts 2.1.5 (Sans, Serif, Mono; regular, negrita, cursiva y ambas)
+             https://github.com/liberationfonts/liberation-fonts/releases (liberation-fonts-ttf-2.1.5)
+             Licencia: SIL Open Font License 1.1 -> liberation/LICENSE
+             Uso: sustitutos de Helvetica, Times y Courier (métricas de Arial, Times New Roman,
+             Courier New). Se incrustan sin modificar con include_bytes!.
+
+dejavu/      DejaVu Sans 2.37 (DejaVuSans.ttf)
+             https://github.com/dejavu-fonts/dejavu-fonts/releases (dejavu-fonts-ttf-2.37)
+             Licencia: Bitstream Vera Fonts + cambios de DejaVu en dominio público -> dejavu/LICENSE
+             Uso: sustituto de Symbol y ZapfDingbats (glifos buscados por su equivalente Unicode).
+             Sin modificar.
+
+adobe/MustRead.html  Aviso de Adobe de los Core 14 AFM. src/generado/tablas.rs contiene un extracto
+             modificado de esos 14 AFM (solo nombres de glifo, anchos WX y la codificación
+             integrada de Symbol y ZapfDingbats).
+             AFM de origen: copia de Apache PDFBox (pdfbox/src/main/resources/org/apache/pdfbox/resources/afm).
+
+adobe/AFM-AVISOS.txt  Avisos de copyright y marcas de esos 14 AFM, copiados literalmente.
+
+adobe/AGL-LICENSE.txt  Adobe Glyph List (glyphlist.txt, zapfdingbats.txt), BSD de 3 cláusulas,
+             https://github.com/adobe-type-tools/agl-aglfn. Tabla AGL y AGL_DINGBATS de tablas.rs.
+
+Las codificaciones (Standard, WinAnsi, MacRoman, MacExpert, Expert de CFF), las cadenas
+estándar de CFF y los charsets Expert/ExpertSubset son datos de las especificaciones (PDF 32000,
+Adobe TN 5176); se extrajeron de pdf.js
+y se pasaron a tablas de Rust (modificación). pdf.js: Copyright 2012-2016 Mozilla Foundation,
+https://github.com/mozilla/pdf.js, Apache License 2.0 -> pdfjs/LICENSE. PDFDocEncoding se
+escribió a mano a partir del anexo D de ISO 32000-1.

@@ -1,0 +1,8 @@
+[package]
+name = "pdfinitivo-arena"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pdfinitivo-motor = { path = "../pdfinitivo-motor" }

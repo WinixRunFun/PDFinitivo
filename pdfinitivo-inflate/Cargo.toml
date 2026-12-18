@@ -1,0 +1,11 @@
+[package]
+name = "pdfinitivo-inflate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Inflado DEFLATE/zlib propio: secuencial rápido, streaming y paralelo dentro de un único stream"
+
+[dependencies]
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

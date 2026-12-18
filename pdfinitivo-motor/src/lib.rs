@@ -1,0 +1,158 @@
+//! PDFinitivo: motor de PDF propio.
+
+pub mod documento;
+pub mod filtros;
+pub mod hilos;
+pub mod lexico;
+pub mod mapa;
+pub mod objetos;
+pub mod paginas;
+pub mod zlib;
+
+use std::path::Path;
+
+/// Imagen dibujada: RGB de 8 bits, filas de arriba abajo.
+pub struct Imagen {
+    pub ancho: u32,
+    pub alto: u32,
+    pub rgb: Vec<u8>,
+    /// Tamaño de la página en puntos (con /UserUnit y /Rotate).
+    pub pt: (f64, f64),
+}
+
+/// Fachada pública del motor.
+pub struct Motor {
+    pub doc: documento::Documento,
+    paginas: usize,
+    caches: contenido::Caches,
+}
+
+impl Motor {
+    pub fn abrir(ruta: &Path) -> Result<Motor, documento::Error> {
+        let doc = documento::Documento::abrir(ruta)?;
+        let paginas = paginas::contar(&doc);
+        Ok(Motor { doc, paginas, caches: contenido::Caches::default() })
+    }
+
+    pub fn num_paginas(&self) -> usize {
+        self.paginas
+    }
+
+    /// Dibuja la página `n` (desde 0) con el lado mayor a `lado` píxeles.
+    pub fn dibujar(&self, n: usize, lado: u32) -> Result<Imagen, String> {
+        let pag = paginas::pagina(&self.doc, n).ok_or_else(|| "no se encuentra la página".to_string())?;
+        let (w, h) = pag.tamano_pt();
+        let (aw, ah) = encajar(w, h, lado);
+        let s = lado as f64 / w.max(h);
+        let ctm = matriz_pagina(&pag, s);
+        let traza = std::env::var_os("PDFINITIVO_TRAZA").is_some();
+        let t = std::time::Instant::now();
+        let datos = contenido_pagina(&self.doc, &pag);
+        if traza {
+            eprintln!("contenido: {} bytes en {:?}", datos.len(), t.elapsed());
+        }
+        let t = std::time::Instant::now();
+        let mut it = contenido::Interprete::new(&self.doc, &self.caches, aw, ah, ctm, pag.recursos.clone());
+        it.ejecutar_pagina(&datos);
+        let mut lista = it.lista;
+        if std::env::var("PDFINITIVO_TRAZA").as_deref() == Ok("2") {
+            for (i, o) in lista.ordenes.iter().enumerate().take(4000) {
+                match o {
+                    lista::Orden::Pintar { forma, fuente, comp, .. } => {
+                        let c = match fuente { lista::Fuente::Color(c) => format!("{c:?}"), _ => "pintor".into() };
+                        if i % 100 == 0 || i < 5 { eprintln!("{i} pintar segs={} caja={:?} color={c} alfa={} modo={:?}", forma.segs.len(), forma.caja, comp.alfa, comp.modo); }
+                    }
+                    lista::Orden::Recortar { forma, regla } if i < 400 => {
+                        eprintln!("{i} recortar segs={} caja={:?} {:?} {:?}", forma.segs.len(), forma.caja, regla, &forma.segs[..forma.segs.len().min(4)]);
+                    }
+                    o if i < 400 => eprintln!("{i} {}", match o { lista::Orden::FinRecorte => "fin", lista::Orden::GrupoIni { .. } => "grupo", lista::Orden::GrupoFin { .. } => "fingrupo", _ => "pintar" }),
+                    _ => {}
+                }
+            }
+        }
+        if traza {
+            eprintln!("interpretar: {} órdenes en {:?}", lista.ordenes.len(), t.elapsed());
+        }
+        let t = std::time::Instant::now();
+        let px = composicion::renderizar(&lista, Some([1.0, 1.0, 1.0]), hilos::num_hilos());
+        if traza {
+            eprintln!("componer: {:?}", t.elapsed());
+        }
+        // Los contornos de las páginas grandes también cuestan al liberarlos.
+        // Cada hilo destruye un tramo distinto una vez terminada la composición.
+        let hilos = hilos::num_hilos();
+        if hilos > 1 && lista.ordenes.len() >= 65536 {
+            let t = std::time::Instant::now();
+            let paso = lista.ordenes.len().div_ceil(hilos);
+            std::thread::scope(|s| {
+                for parte in lista.ordenes.chunks_mut(paso) {
+                    s.spawn(move || {
+                        for o in parte { *o = lista::Orden::FinRecorte; }
+                    });
+                }
+            });
+            if traza { eprintln!("liberar órdenes: {:?}", t.elapsed()); }
+        }
+        Ok(Imagen { ancho: aw, alto: ah, rgb: composicion::a_rgb8(&px), pt: (w, h) })
+    }
+}
+
+/// Tamaño en píxeles con el lado mayor a `lado` (como `encajar` de comun.h).
+pub fn encajar(w: f64, h: f64, lado: u32) -> (u32, u32) {
+    let l = lado as f64;
+    let (a, b) = if w >= h { (l, (l * h / w + 0.5).floor()) } else { ((l * w / h + 0.5).floor(), l) };
+    ((a as u32).max(1), (b as u32).max(1))
+}
+pub mod geom;
+pub mod raster;
+pub mod color;
+pub mod composicion;
+pub mod contenido;
+pub mod funciones;
+pub mod imagen;
+pub mod lista;
+pub mod patron;
+pub mod sombreado;
+pub mod texto;
+pub mod trazo;
+
+/// CTM de la página: espacio de la página → píxeles (y hacia abajo), con CropBox, /UserUnit y /Rotate.
+pub fn matriz_pagina(p: &paginas::Pagina, s: f64) -> geom::Matriz {
+    let r = p.recorte;
+    let uu = p.unidad;
+    let m0 = geom::Matriz::traslacion(-r[0], -r[1]).por(&geom::Matriz::escala(uu, uu));
+    let (w, h) = ((r[2] - r[0]) * uu, (r[3] - r[1]) * uu);
+    let rot = match p.rotacion {
+        90 => geom::Matriz::new(0.0, s, s, 0.0, 0.0, 0.0),
+        180 => geom::Matriz::new(-s, 0.0, 0.0, s, w * s, 0.0),
+        270 => geom::Matriz::new(0.0, -s, -s, 0.0, h * s, w * s),
+        _ => geom::Matriz::new(s, 0.0, 0.0, -s, 0.0, h * s),
+    };
+    m0.por(&rot)
+}
+
+/// Contenido de la página: sus streams decodificados y unidos.
+pub fn contenido_pagina(doc: &documento::Documento, p: &paginas::Pagina) -> Vec<u8> {
+    let c = doc.get(&p.dic, b"Contents");
+    let mut v = Vec::new();
+    let mut uno = |o: &objetos::Objeto| {
+        if let Some(s) = doc.resolver(o).stream() {
+            let datos = doc.decodificar(s).datos;
+            if v.is_empty() {
+                v = datos;
+            } else {
+                v.extend_from_slice(&datos);
+            }
+            v.push(b'\n');
+        }
+    };
+    match &c {
+        objetos::Objeto::Lista(l) => {
+            for o in l.iter() {
+                uno(o);
+            }
+        }
+        o => uno(o),
+    }
+    v
+}

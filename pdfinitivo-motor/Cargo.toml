@@ -1,0 +1,10 @@
+[package]
+name = "pdfinitivo-motor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pdfinitivo-inflate = { path = "../pdfinitivo-inflate" }
+pdfinitivo-funcion = { path = "../pdfinitivo-funcion" }
+pdfinitivo-fuentes = { path = "../pdfinitivo-fuentes" }

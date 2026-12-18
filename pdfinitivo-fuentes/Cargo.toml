@@ -1,0 +1,8 @@
+[package]
+name = "pdfinitivo-fuentes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Programas de fuente (TrueType, CFF, Type 1) para el render de PDF: contornos y métricas"
+
+[dependencies]

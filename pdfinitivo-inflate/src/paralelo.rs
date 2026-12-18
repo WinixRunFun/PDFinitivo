@@ -18,11 +18,13 @@
 //! presupuesto de bytes en vuelo.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::buscar::{analizar, Analisis};
 use crate::marcas::{inflar_lento, ParadaL, Salida, SalidaU16, MARCA_MALA, VENTANA};
-use crate::nucleo::{inflar, Bloque, Estado, Parada, MARGEN};
+use crate::nucleo::{huffman_u8, huffman_u8_fijo, inflar, Bloque, Estado, FinHuffman, Parada, MARGEN};
+use crate::tablas::{fija_combinada, fijas, FIJA_BITS, LIT, LIT2, MALO};
 use crate::Error;
 
 /// Bytes de entrada por trozo.
@@ -155,6 +157,13 @@ impl Ctx<'_> {
         self.pool16.lock().unwrap().pop().unwrap_or_else(|| Vec::with_capacity(256 * 1024))
     }
 
+    fn devolver8(&self, mut cuerpo: Vec<u8>) {
+        if cuerpo.capacity() >= VENTANA + self.tope + MARGEN {
+            cuerpo.clear();
+            self.pool8.lock().unwrap().push(cuerpo);
+        }
+    }
+
     fn reciclar(&self, p: Pieza) {
         let Pieza { mut pref16, mut cuerpo, .. } = p;
         if cuerpo.capacity() >= VENTANA + self.tope + MARGEN {
@@ -204,11 +213,27 @@ struct Pieza {
     fin: Fin,
     /// Últimos 32 KiB de `cuerpo` si tiene al menos eso.
     ventana: Option<Arc<[u8]>>,
+    /// Si la hay, `cuerpo` no lleva bytes sino códigos: el código `c` es el símbolo
+    /// `paleta[c]`, un byte o un marcador de la ventana anterior a la pieza.
+    paleta: Option<Box<[u16; 256]>>,
 }
 
 impl Pieza {
     fn len(&self) -> usize {
         self.pref16.len() + self.cuerpo.len() - self.ini
+    }
+    /// Símbolo `i` de la salida de la pieza: un byte o un marcador.
+    #[inline]
+    fn simbolo(&self, i: usize) -> u16 {
+        let n16 = self.pref16.len();
+        if i < n16 {
+            return self.pref16[i];
+        }
+        let c = self.cuerpo[self.ini + i - n16];
+        match &self.paleta {
+            Some(p) => p[c as usize],
+            None => c as u16,
+        }
     }
     /// Memoria que ocupa (lo usado; los búferes se reciclan).
     fn bytes(&self) -> usize {
@@ -300,6 +325,7 @@ fn decodificar(ctx: &Ctx, t: TareaDec) -> (Pieza, Option<TareaDec>) {
         fin_desconocido: false,
         fin: Fin::SinArranque,
         ventana: None,
+        paleta: None,
     };
     let (mut st, ventana_u8): (Box<Estado>, Option<Vec<u8>>) = match t.inicio {
         Inicio::Origen => (Box::new(Estado::nuevo(datos, 0, Bloque::Cabecera)), Some(Vec::new())),
@@ -318,76 +344,387 @@ fn decodificar(ctx: &Ctx, t: TareaDec) -> (Pieza, Option<TareaDec>) {
         },
     };
 
-    // ---- Fase u16 (ventana desconocida).
-    if let Some(w) = ventana_u8 {
-        let mut c = ctx.buf8();
-        c.extend_from_slice(&w);
-        p.ini = w.len();
-        p.cuerpo = c;
-    } else {
-        let mut sal = SalidaU16 { v: ctx.buf16(), ultima: 0, tope: ctx.tope };
-        loop {
-            match inflar_lento(&mut st, datos, &mut sal, lim, por_simbolo, true) {
-                Ok(ParadaL::EobDesconocido) => p.eob = Some(sal.len()),
-                Ok(ParadaL::Limpio) => {
-                    let n = sal.v.len();
-                    let mut c = ctx.buf8();
-                    c.extend(sal.v[n - VENTANA..].iter().map(|&x| x as u8));
-                    p.ini = VENTANA;
-                    p.cuerpo = c;
-                    p.pref16 = sal.v;
-                    break;
+    // ---- Fase u16 (ventana desconocida), si hace falta.
+    let mut sal = match ventana_u8 {
+        Some(w) => {
+            let mut c = ctx.buf8();
+            c.extend_from_slice(&w);
+            p.ini = w.len();
+            p.cuerpo = c;
+            None
+        }
+        None => Some(SalidaU16 { v: ctx.buf16(), ultima: 0, tope: ctx.tope, revisar: VENTANA }),
+    };
+    loop {
+        let mut compacto = None;
+        if let Some(mut sal) = sal.take() {
+            loop {
+                match inflar_lento(&mut st, datos, &mut sal, lim, por_simbolo, true) {
+                    Ok(ParadaL::EobDesconocido) => p.eob = Some(sal.len()),
+                    Ok(ParadaL::Limpio) => {
+                        let n = sal.v.len();
+                        let mut c = ctx.buf8();
+                        c.extend(sal.v[n - VENTANA..].iter().map(|&x| x as u8));
+                        p.ini = VENTANA;
+                        p.cuerpo = c;
+                        p.pref16 = sal.v;
+                        break;
+                    }
+                    // Quedan marcadores, pero quizá tan pocos que caben en los bytes libres.
+                    Ok(ParadaL::Revisar) => {
+                        let n = sal.v.len();
+                        match Compacto::nuevo(&sal.v[n - VENTANA..]) {
+                            Some(co) => {
+                                COMPACTAS.fetch_add(1, Ordering::Relaxed);
+                                let mut c = ctx.buf8();
+                                c.extend(sal.v[n - VENTANA..].iter().map(|&x| co.codigo(x)));
+                                p.ini = VENTANA;
+                                p.cuerpo = c;
+                                p.pref16 = sal.v;
+                                compacto = Some(co);
+                                break;
+                            }
+                            None => sal.revisar = n + VENTANA,
+                        }
+                    }
+                    Ok(ParadaL::SinEspacio) => {
+                        p.pref16 = sal.v;
+                        p.fin_final = st.final_;
+                        p.fin_desconocido = st.final_desconocido;
+                        p.fin = Fin::Tope;
+                        let sig = TareaDec { j: t.j, k: t.k + 1, gen: t.gen, inicio: Inicio::Continua(st, None) };
+                        return (p, Some(sig));
+                    }
+                    r => {
+                        p.pref16 = sal.v;
+                        p.fin = match r {
+                            Ok(ParadaL::Limite) => Fin::Corte(st),
+                            Ok(_) => Fin::Stream,
+                            Err(e) => Fin::Error(e),
+                        };
+                        return (terminar(p), None);
+                    }
                 }
-                Ok(ParadaL::SinEspacio) => {
-                    p.pref16 = sal.v;
+            }
+        }
+        let n16 = p.pref16.len();
+
+        // ---- Fase compacta: bytes, con los marcadores que quedan en códigos prestados.
+        if let Some(co) = compacto {
+            let choque = loop {
+                match inflar_compacto(&mut st, datos, &mut p.cuerpo, lim, por_simbolo, &co) {
+                    Ok(Compacta::Parada(Parada::EobDesconocido)) => p.eob = Some(n16 + p.cuerpo.len() - p.ini),
+                    Ok(Compacta::Choque) => break true,
+                    Ok(Compacta::Parada(Parada::SinEspacio)) => {
+                        p.paleta = Some(co.inv);
+                        p.fin_final = st.final_;
+                        p.fin_desconocido = st.final_desconocido;
+                        p.fin = Fin::Tope;
+                        // La pieza siguiente empieza otra vez con marcadores de su propia ventana.
+                        let sig = TareaDec { j: t.j, k: t.k + 1, gen: t.gen, inicio: Inicio::Continua(st, None) };
+                        return (p, Some(sig));
+                    }
+                    r => {
+                        p.paleta = Some(co.inv);
+                        p.fin = match r {
+                            Ok(Compacta::Parada(Parada::Limite)) => Fin::Corte(st),
+                            Ok(_) => Fin::Stream,
+                            Err(e) => Fin::Error(e),
+                        };
+                        return (terminar(p), None);
+                    }
+                }
+            };
+            debug_assert!(choque);
+            CHOQUES.fetch_add(1, Ordering::Relaxed);
+            // Ha entrado un literal con un código prestado (o un dato inválido): lo hecho en
+            // compacto vuelve a símbolos de 16 bits y se sigue por el camino general.
+            let mut v = std::mem::take(&mut p.pref16);
+            v.extend(p.cuerpo[p.ini..].iter().map(|&c| co.inv[c as usize]));
+            let cuerpo = std::mem::take(&mut p.cuerpo);
+            ctx.devolver8(cuerpo);
+            p.ini = 0;
+            let n = v.len();
+            let ultima = match v[n - VENTANA..].iter().rposition(|&x| x >= 256) {
+                Some(i) => n - VENTANA + i + 1,
+                None => n - VENTANA,
+            };
+            sal = Some(SalidaU16 { v, ultima, tope: ctx.tope, revisar: n + VENTANA });
+            continue;
+        }
+
+        // ---- Fase u8 (rápida).
+        loop {
+            match inflar(&mut st, datos, &mut p.cuerpo, 0, lim, por_simbolo) {
+                Ok(Parada::EobDesconocido) => p.eob = Some(n16 + p.cuerpo.len() - p.ini),
+                Ok(Parada::SinEspacio) => {
+                    let n = p.cuerpo.len();
+                    let v = p.cuerpo[n.saturating_sub(VENTANA)..].to_vec();
                     p.fin_final = st.final_;
                     p.fin_desconocido = st.final_desconocido;
                     p.fin = Fin::Tope;
-                    let sig = TareaDec { j: t.j, k: t.k + 1, gen: t.gen, inicio: Inicio::Continua(st, None) };
-                    return (p, Some(sig));
+                    let sig = TareaDec { j: t.j, k: t.k + 1, gen: t.gen, inicio: Inicio::Continua(st, Some(v)) };
+                    return (precalcular_ventana(p), Some(sig));
                 }
                 r => {
-                    p.pref16 = sal.v;
                     p.fin = match r {
-                        Ok(ParadaL::Limite) => Fin::Corte(st),
+                        Ok(Parada::Limite) => Fin::Corte(st),
                         Ok(_) => Fin::Stream,
                         Err(e) => Fin::Error(e),
                     };
-                    return (terminar(p), None);
+                    return (precalcular_ventana(terminar(p)), None);
                 }
             }
         }
     }
+}
 
-    // ---- Fase u8 (rápida).
-    let n16 = p.pref16.len();
+// ---------------------------------------------------------------------------------------------
+// Fase compacta.
+//
+// Un trozo que empieza sin conocer su ventana escribe símbolos de 16 bits: bytes y marcadores.
+// Tras 32 KiB de salida, lo que una copia puede traer está todo en la ventana del propio trozo.
+// Si en ella quedan `K` marcadores distintos y `D` valores de byte distintos con `D + K <= 256`,
+// cada marcador toma prestado un valor de byte que la ventana no usa. Desde ahí las copias
+// mueven bytes sin más, y el decodificador rápido sirve tal cual. Lo único que rompe la
+// equivalencia es que entre como literal uno de los valores prestados: esas entradas de la
+// tabla de Huffman se marcan como inválidas, de modo que el decodificador se detiene en ellas.
+
+/// Veces que una pieza ha pasado a la fase compacta y veces que ha tenido que dejarla, en
+/// todo el proceso. Para pruebas y diagnóstico.
+#[doc(hidden)]
+pub static COMPACTAS: AtomicU64 = AtomicU64::new(0);
+#[doc(hidden)]
+pub static CHOQUES: AtomicU64 = AtomicU64::new(0);
+
+/// Como mucho estos marcadores distintos para pasar a compacto.
+const MAX_PRESTADOS: usize = 64;
+/// Entrada que se decodifica de una vez en compacto; ante un choque se repite desde su inicio.
+const PASO_COMPACTO: u64 = 8 * (256 << 10);
+
+struct Compacto {
+    /// Símbolo de cada código: él mismo, o el marcador al que se ha prestado.
+    inv: Box<[u16; 256]>,
+    prestado: [bool; 256],
+    /// Marcadores con código prestado y su código.
+    marcas: Vec<(u16, u8)>,
+}
+
+impl Compacto {
+    /// Paleta para seguir en bytes tras la ventana `v` (32 KiB de símbolos), si se puede.
+    fn nuevo(v: &[u16]) -> Option<Compacto> {
+        let mut usado = [false; 256];
+        let mut marcas: Vec<(u16, u8)> = Vec::new();
+        for &x in v {
+            if x < 256 {
+                usado[x as usize] = true;
+            } else if x == MARCA_MALA {
+                return None;
+            } else if !marcas.iter().any(|m| m.0 == x) {
+                if marcas.len() == MAX_PRESTADOS {
+                    return None;
+                }
+                marcas.push((x, 0));
+            }
+        }
+        let libres = usado.iter().filter(|u| !**u).count();
+        if marcas.is_empty() || marcas.len() > libres {
+            return None;
+        }
+        let mut inv = Box::new([0u16; 256]);
+        for (i, s) in inv.iter_mut().enumerate() {
+            *s = i as u16;
+        }
+        // Códigos libres tomados de los dos extremos, alternando.
+        let mut prestado = [false; 256];
+        let (mut bajo, mut alto) = (0usize, 255usize);
+        for (k, m) in marcas.iter_mut().enumerate() {
+            let c = if k % 2 == 0 {
+                while usado[alto] {
+                    alto -= 1;
+                }
+                alto
+            } else {
+                while usado[bajo] {
+                    bajo += 1;
+                }
+                bajo
+            };
+            usado[c] = true;
+            prestado[c] = true;
+            inv[c] = m.0;
+            m.1 = c as u8;
+        }
+        Some(Compacto { inv, prestado, marcas })
+    }
+
+    #[inline]
+    fn codigo(&self, x: u16) -> u8 {
+        if x < 256 {
+            return x as u8;
+        }
+        self.marcas.iter().find(|m| m.0 == x).map_or(0, |m| m.1)
+    }
+}
+
+enum Compacta {
+    Parada(Parada),
+    /// Algo no encaja con la paleta. El estado y la salida quedan en un punto anterior válido.
+    Choque,
+}
+
+/// Entradas de literal cambiadas en las tablas del bloque en curso.
+#[derive(Default)]
+struct Parche {
+    eran_fijas: bool,
+    deshacer: Vec<(u32, u32)>,
+    /// Tabla combinada de Huffman fijo sin los literales prestados.
+    combinada: Option<Box<[u32; 1 << FIJA_BITS]>>,
+}
+
+impl Parche {
+    /// Marca como inválidos los literales con valor prestado en las tablas del bloque.
+    fn poner(&mut self, st: &mut Estado, co: &Compacto) {
+        self.quitar(st);
+        if st.fijas {
+            let f = fijas();
+            st.t.lit.copy_from_slice(&f.lit);
+            st.t.dist.copy_from_slice(&f.dist);
+            st.fijas = false;
+            self.eran_fijas = true;
+            if self.combinada.is_none() {
+                let mut c = Box::new(*fija_combinada());
+                for e in c.iter_mut() {
+                    // Un literal: longitud 1 y su valor en los 8 bits altos.
+                    if (*e >> 15) & 0x1ff == 1 && co.prestado[(*e >> 24) as usize] {
+                        *e = 0;
+                    }
+                }
+                self.combinada = Some(c);
+            }
+        }
+        for (i, e) in st.t.lit.iter_mut().enumerate() {
+            if *e & LIT != 0
+                && (co.prestado[((*e >> 8) & 0xff) as usize] || (*e & LIT2 != 0 && co.prestado[((*e >> 16) & 0xff) as usize]))
+            {
+                if !self.eran_fijas {
+                    self.deshacer.push((i as u32, *e));
+                }
+                *e = MALO;
+            }
+        }
+    }
+
+    /// Deja el estado como si no se hubiera tocado.
+    fn quitar(&mut self, st: &mut Estado) {
+        if self.eran_fijas {
+            st.fijas = true;
+            self.eran_fijas = false;
+        }
+        for (i, e) in self.deshacer.drain(..) {
+            st.t.lit[i as usize] = e;
+        }
+    }
+}
+
+/// Como [`inflar`], con `out` en códigos de la paleta `co`. Ante un literal prestado, un dato
+/// inválido o un final inesperado dentro de un bloque devuelve `Choque`, con el estado y la
+/// salida en una frontera de símbolo anterior: quien llama sigue desde ahí por el camino general.
+fn inflar_compacto(st: &mut Estado, inp: &[u8], out: &mut Vec<u8>, limite: u64, por_simbolo: bool, co: &Compacto) -> Result<Compacta, Error> {
+    let mut parche = Parche::default();
+    if st.bloque == Bloque::Huffman {
+        parche.poner(st, co);
+    }
+    let r = compacto_bucle(st, inp, out, limite, por_simbolo, co, &mut parche);
+    parche.quitar(st);
+    r
+}
+
+fn compacto_bucle(st: &mut Estado, inp: &[u8], out: &mut Vec<u8>, limite: u64, por_simbolo: bool, co: &Compacto, parche: &mut Parche) -> Result<Compacta, Error> {
+    let lim_simbolo = if por_simbolo { limite } else { u64::MAX };
     loop {
-        match inflar(&mut st, datos, &mut p.cuerpo, 0, lim, por_simbolo) {
-            Ok(Parada::EobDesconocido) => p.eob = Some(n16 + p.cuerpo.len() - p.ini),
-            Ok(Parada::SinEspacio) => {
-                let n = p.cuerpo.len();
-                let v = p.cuerpo[n.saturating_sub(VENTANA)..].to_vec();
-                p.fin_final = st.final_;
-                p.fin_desconocido = st.final_desconocido;
-                p.fin = Fin::Tope;
-                let sig = TareaDec { j: t.j, k: t.k + 1, gen: t.gen, inicio: Inicio::Continua(st, Some(v)) };
-                return (precalcular_ventana(p), Some(sig));
+        match st.bloque {
+            Bloque::Cabecera => {
+                if st.final_ {
+                    st.bloque = Bloque::Fin;
+                    continue;
+                }
+                if st.bits() >= limite {
+                    return Ok(Compacta::Parada(Parada::Limite));
+                }
+                st.leer_cabecera(inp)?;
+                if st.bloque == Bloque::Huffman {
+                    parche.poner(st, co);
+                }
             }
-            r => {
-                p.fin = match r {
-                    Ok(Parada::Limite) => Fin::Corte(st),
-                    Ok(_) => Fin::Stream,
-                    Err(e) => Fin::Error(e),
+            Bloque::LenAlmacenado => st.leer_len_almacenado(inp)?,
+            Bloque::Almacenado(n) => {
+                let libre = out.capacity() - out.len();
+                if libre < MARGEN {
+                    return Ok(Compacta::Parada(Parada::SinEspacio));
+                }
+                let b = st.bits();
+                if b >= lim_simbolo {
+                    return Ok(Compacta::Parada(Parada::Limite));
+                }
+                let hasta_lim = ((lim_simbolo - b).div_ceil(8)).min(usize::MAX as u64) as usize;
+                let disp = inp.len().saturating_sub(st.l.pos);
+                let c = (n as usize).min(libre).min(disp).min(hasta_lim);
+                let bytes = &inp[st.l.pos..st.l.pos + c];
+                if bytes.iter().any(|&x| co.prestado[x as usize]) {
+                    return Ok(Compacta::Choque);
+                }
+                out.extend_from_slice(bytes);
+                st.l.pos += c;
+                let resto = n - c as u32;
+                st.bloque = if resto == 0 { Bloque::Cabecera } else { Bloque::Almacenado(resto) };
+                if resto != 0 && c == disp {
+                    return Err(Error::Truncado);
+                }
+            }
+            Bloque::Huffman => {
+                if out.capacity() - out.len() < MARGEN {
+                    return Ok(Compacta::Parada(Parada::SinEspacio));
+                }
+                // Punto al que volver: el decodificador rápido no deja el estado en una
+                // frontera de símbolo cuando encuentra una entrada inválida.
+                let (l0, n0) = (st.l, out.len());
+                let sub = lim_simbolo.min(st.bits().saturating_add(PASO_COMPACTO));
+                let r = match (&parche.combinada, parche.eran_fijas) {
+                    (Some(ct), true) => huffman_u8_fijo(st, inp, out, 0, sub, ct),
+                    _ => huffman_u8(st, inp, out, 0, sub),
                 };
-                return (precalcular_ventana(terminar(p)), None);
+                match r {
+                    Ok(FinHuffman::FinBloque) => {
+                        parche.quitar(st);
+                        st.bloque = Bloque::Cabecera;
+                        if st.final_desconocido {
+                            st.final_desconocido = false;
+                            st.final_ = false;
+                            return Ok(Compacta::Parada(Parada::EobDesconocido));
+                        }
+                    }
+                    Ok(FinHuffman::SinEspacio) => return Ok(Compacta::Parada(Parada::SinEspacio)),
+                    Ok(FinHuffman::Limite) => {
+                        if st.bits() >= lim_simbolo {
+                            return Ok(Compacta::Parada(Parada::Limite));
+                        }
+                    }
+                    Err(_) => {
+                        st.l = l0;
+                        out.truncate(n0);
+                        return Ok(Compacta::Choque);
+                    }
+                }
             }
+            Bloque::Fin => return Ok(Compacta::Parada(Parada::FinStream)),
         }
     }
 }
 
 fn precalcular_ventana(mut p: Pieza) -> Pieza {
     let n = p.cuerpo.len();
-    if n >= VENTANA {
+    if n >= VENTANA && p.paleta.is_none() {
         p.ventana = Some(Arc::from(&p.cuerpo[n - VENTANA..]));
     }
     p
@@ -655,13 +992,15 @@ impl Coord {
 // al sucesor antes de emitir los megabytes restantes. Para piezas cortas,
 // mixtas o con referencias inválidas se conserva el camino habitual.
 fn ventana_anticipada(t: &TareaEmit) -> Option<Arc<[u8]>> {
-    if !t.calcular_ventana || t.fin - t.corte < VENTANA || t.fin > t.pieza.pref16.len() {
+    let p = &t.pieza;
+    if !t.calcular_ventana || t.fin - t.corte < VENTANA || (t.fin > p.pref16.len() && p.paleta.is_none()) {
         return None;
     }
     let w = &t.ventana_pred;
     let falta = VENTANA - w.len();
     let mut cola = Vec::with_capacity(VENTANA);
-    for &v in &t.pieza.pref16[t.fin - VENTANA..t.fin] {
+    for i in t.fin - VENTANA..t.fin {
+        let v = p.simbolo(i);
         cola.push(if v < 256 {
             v as u8
         } else {
@@ -745,26 +1084,67 @@ fn emitir(t: &TareaEmit, scratch: &mut Vec<u8>, sumidero: &(dyn Fn(u64, &[u8]) +
         sumidero(off, scratch);
         off += scratch.len() as u64;
     }
-    let mut cuerpo: &[u8] = &[];
     if r.is_ok() && b > n16 {
         let desde = p.ini + a.max(n16) - n16;
         let hasta = p.ini + b - n16;
-        cuerpo = &p.cuerpo[desde..hasta];
-        if !cuerpo.is_empty() {
-            sumidero(off, cuerpo);
+        let cuerpo = &p.cuerpo[desde..hasta];
+        match &p.paleta {
+            None => {
+                if !cuerpo.is_empty() {
+                    sumidero(off, cuerpo);
+                }
+            }
+            // Códigos: cada uno es un byte o un marcador, que ya se puede resolver.
+            Some(paleta) => {
+                let mut tabla = [0u8; 256];
+                let mut mala = [false; 256];
+                let mut alguna_mala = false;
+                for (c, &s) in paleta.iter().enumerate() {
+                    if s < 256 {
+                        tabla[c] = s as u8;
+                    } else {
+                        match ((s - 256) as usize).checked_sub(falta).and_then(|i| w.get(i)) {
+                            Some(&x) if s != MARCA_MALA => tabla[c] = x,
+                            _ => {
+                                mala[c] = true;
+                                alguna_mala = true;
+                            }
+                        }
+                    }
+                }
+                for trozo in cuerpo.chunks(1 << 20) {
+                    let mut bueno = trozo;
+                    if alguna_mala {
+                        if let Some(k) = trozo.iter().position(|&c| mala[c as usize]) {
+                            bueno = &trozo[..k];
+                            r = Err(Error::Datos("distancia más allá del principio"));
+                        }
+                    }
+                    scratch.clear();
+                    scratch.extend(bueno.iter().map(|&c| tabla[c as usize]));
+                    if !scratch.is_empty() {
+                        sumidero(off, scratch);
+                        off += scratch.len() as u64;
+                    }
+                    if r.is_err() {
+                        break;
+                    }
+                }
+            }
         }
     }
     if r.is_err() {
         return (Some(w.clone()), r);
     }
     let ventana = if t.calcular_ventana {
-        let total = w.len() + scratch.len() + cuerpo.len();
-        let mut v: Vec<u8> = Vec::with_capacity(VENTANA.min(total));
-        let mut quitar = total.saturating_sub(VENTANA);
-        for parte in [&w[..], &scratch[..], cuerpo] {
-            let q = quitar.min(parte.len());
-            v.extend_from_slice(&parte[q..]);
-            quitar -= q;
+        // Los últimos 32 KiB de la ventana anterior seguida de lo emitido.
+        let n = VENTANA.min(w.len() + (b - a));
+        let de_pieza = n.min(b - a);
+        let mut v: Vec<u8> = Vec::with_capacity(n);
+        v.extend_from_slice(&w[w.len() - (n - de_pieza)..]);
+        for i in b - de_pieza..b {
+            let s = p.simbolo(i);
+            v.push(if s < 256 { s as u8 } else { w[(s - 256) as usize - falta] });
         }
         Some(Arc::from(v))
     } else {
@@ -869,7 +1249,7 @@ fn la_ventana_anticipada_coincide_con_la_emision_completa() {
         ventana_pred: Arc::from((0..13u8).collect::<Vec<_>>()),
         pieza: Pieza {
             verificable: false, pref16, cuerpo: Vec::new(), ini: 0, eob: None,
-            fin_final: true, fin_desconocido: false, fin: Fin::Stream, ventana: None,
+            fin_final: true, fin_desconocido: false, fin: Fin::Stream, ventana: None, paleta: None,
         },
     };
     let (esperada, r) = emitir(&t, &mut Vec::new(), &|_, _| {});
@@ -880,5 +1260,78 @@ fn la_ventana_anticipada_coincide_con_la_emision_completa() {
     t.pieza.pref16[fin - 1] = 256;
     assert!(ventana_anticipada(&t).is_none());
     t.fin = VENTANA - 1;
+    assert!(ventana_anticipada(&t).is_none());
+}
+
+#[test]
+fn la_entrega_de_una_pieza_compacta_resuelve_los_codigos() {
+    // Prefijo de 16 bits con unos pocos marcadores vivos en su última ventana.
+    let w: Vec<u8> = (0..VENTANA).map(|i| (i * 31 % 251) as u8).collect();
+    let mut pref16: Vec<u16> = (0..VENTANA + 500).map(|i| 40 + (i % 60) as u16).collect();
+    for k in 0..300 {
+        pref16[500 + k * 97] = 256 + ((k % 20) * 1500) as u16;
+    }
+    let co = Compacto::nuevo(&pref16[500..]).expect("caben");
+    assert_eq!(co.marcas.len(), 20);
+    for &(m, c) in &co.marcas {
+        assert!(co.prestado[c as usize] && co.inv[c as usize] == m && !(40..100).contains(&c));
+    }
+    // Cuerpo: la ventana en códigos y después más códigos, también de los prestados.
+    let mut cuerpo: Vec<u8> = pref16[500..].iter().map(|&x| co.codigo(x)).collect();
+    let extra = 3 * VENTANA + 777;
+    for i in 0..extra {
+        cuerpo.push(if i % 53 == 0 { co.marcas[i % 20].1 } else { 40 + (i % 60) as u8 });
+    }
+    let simbolos: Vec<u16> = pref16.iter().copied().chain(cuerpo[VENTANA..].iter().map(|&c| co.inv[c as usize])).collect();
+    let resolver = |w: &[u8]| -> Vec<u8> {
+        let falta = VENTANA - w.len();
+        simbolos.iter().map_while(|&s| if s < 256 { Some(s as u8) } else { ((s - 256) as usize).checked_sub(falta).map(|i| w[i]) }).collect()
+    };
+    let n = simbolos.len();
+    let mut t = TareaEmit {
+        id: 0,
+        corte: 0,
+        fin: n,
+        offset: 1000,
+        ventana_pred: Arc::from(&w[..]),
+        calcular_ventana: true,
+        pieza: Pieza {
+            verificable: false, pref16, cuerpo, ini: VENTANA, eob: None,
+            fin_final: true, fin_desconocido: false, fin: Fin::Stream, ventana: None, paleta: Some(co.inv.clone()),
+        },
+    };
+    let recoger = |t: &TareaEmit| {
+        let partes: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+        let (v, r) = emitir(t, &mut Vec::new(), &|o, b| partes.lock().unwrap().push((o, b.to_vec())));
+        let mut sal = Vec::new();
+        for (o, b) in partes.into_inner().unwrap() {
+            assert_eq!(o as usize, 1000 + sal.len());
+            sal.extend_from_slice(&b);
+        }
+        (v, r, sal)
+    };
+    let bien = resolver(&w);
+    assert_eq!(bien.len(), n);
+    let (v, r, sal) = recoger(&t);
+    r.unwrap();
+    assert!(sal == bien);
+    assert_eq!(&v.clone().unwrap()[..], &bien[n - VENTANA..]);
+    assert_eq!(ventana_anticipada(&t).unwrap(), v.unwrap());
+    // Emisión parcial: la ventana es la de lo emitido.
+    t.fin = n - 1234;
+    let (v, r, sal) = recoger(&t);
+    r.unwrap();
+    assert!(sal == bien[..n - 1234]);
+    assert_eq!(&v.clone().unwrap()[..], &bien[n - 1234 - VENTANA..n - 1234]);
+    assert_eq!(ventana_anticipada(&t).unwrap(), v.unwrap());
+    // Ventana anterior corta (principio del flujo): los marcadores que caen antes de ella son
+    // un error, y se entrega solo lo anterior al primero.
+    t.fin = n;
+    t.ventana_pred = Arc::from(&w[VENTANA - 2000..]);
+    let corto = resolver(&w[VENTANA - 2000..]);
+    assert!(corto.len() < n);
+    let (_, r, sal) = recoger(&t);
+    assert!(r.is_err());
+    assert!(sal == corto);
     assert!(ventana_anticipada(&t).is_none());
 }

@@ -20,6 +20,8 @@ use nucleo::{inflar, Bloque, Estado, Parada, MARGEN};
 pub use paralelo::{zlib_paralelo, zlib_paralelo_a_vec, zlib_paralelo_soltando, Soltar};
 #[doc(hidden)]
 pub use paralelo::zlib_paralelo_param;
+#[doc(hidden)]
+pub use paralelo::{CHOQUES, COMPACTAS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

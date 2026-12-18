@@ -429,9 +429,9 @@ unsafe fn fijo_rapido(
     pp: &mut usize,
     cap: usize,
     base: usize,
-    ) -> Option<Result<FinHuffman, Error>> {
-    let ct = fija_combinada();
-    let gen = fijas();
+    gen: &Tablas,
+    ct: &[u32; 1 << FIJA_BITS],
+) -> Option<Result<FinHuffman, Error>> {
     let ip = inp.as_ptr();
     // Último bit desde el que se puede cargar una palabra con holgura.
     let lim = (inp_lim.len().saturating_sub(32) as u64) * 8;
@@ -535,11 +535,26 @@ pub fn huffman_u8(st: &mut Estado, inp: &[u8], out: &mut Vec<u8>, base: usize, l
     let fijo = std::ptr::eq(t, fijas()) && std::env::var_os("PDFINITIVO_SIN_FIJO").is_none();
     let r = unsafe {
         if fijo {
-            huffman_u8_bucle::<true>(l, inp, out.as_mut_ptr(), &mut p, cap, base, limite, t)
+            huffman_u8_bucle::<true>(l, inp, out.as_mut_ptr(), &mut p, cap, base, limite, t, fija_combinada())
         } else {
-            huffman_u8_bucle::<false>(l, inp, out.as_mut_ptr(), &mut p, cap, base, limite, t)
+            huffman_u8_bucle::<false>(l, inp, out.as_mut_ptr(), &mut p, cap, base, limite, t, fija_combinada())
         }
     };
+    unsafe { out.set_len(p) };
+    r
+}
+
+/// Como [`huffman_u8`] para un bloque de Huffman fijo cuyas tablas son variantes de las fijas:
+/// las generales en `st.t` (con `st.fijas` a falso) y la combinada en `ct`. Las dos deben
+/// rechazar los mismos símbolos; una entrada nula de `ct` remite a las generales.
+pub fn huffman_u8_fijo(st: &mut Estado, inp: &[u8], out: &mut Vec<u8>, base: usize, limite: u64, ct: &[u32; 1 << FIJA_BITS]) -> Result<FinHuffman, Error> {
+    debug_assert!(!st.fijas);
+    let (l, t) = st.partes();
+    let cap = out.capacity();
+    let mut p = out.len();
+    debug_assert!(base <= p);
+    // SAFETY: como en `huffman_u8`.
+    let r = unsafe { huffman_u8_bucle::<true>(l, inp, out.as_mut_ptr(), &mut p, cap, base, limite, t, ct) };
     unsafe { out.set_len(p) };
     r
 }
@@ -556,6 +571,7 @@ unsafe fn huffman_u8_bucle<const FIJO: bool>(
     base: usize,
     limite: u64,
     t: &Tablas,
+    ct: &[u32; 1 << FIJA_BITS],
 ) -> Result<FinHuffman, Error> {
     let lt = &t.lit;
     let dt = &t.dist;
@@ -608,7 +624,7 @@ unsafe fn huffman_u8_bucle<const FIJO: bool>(
             }
             if FIJO {
                 guardar!();
-                match fijo_rapido(lec, &inp[..ilen], inp, o, pp, cap, base) {
+                match fijo_rapido(lec, &inp[..ilen], inp, o, pp, cap, base, t, ct) {
                     Some(r) => return r,
                     None => {
                         bb = lec.bb;

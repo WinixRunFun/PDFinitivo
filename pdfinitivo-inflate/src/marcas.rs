@@ -24,6 +24,10 @@ pub trait Salida {
     fn libre(&self) -> usize;
     /// Los últimos 32 KiB no tienen marcadores.
     fn limpio(&self) -> bool;
+    /// Toca mirar si los marcadores que quedan caben en un byte.
+    fn revisar(&self) -> bool {
+        false
+    }
 }
 
 pub struct SalidaU16 {
@@ -31,6 +35,8 @@ pub struct SalidaU16 {
     /// Índice tras el último marcador escrito.
     pub ultima: usize,
     pub tope: usize,
+    /// Longitud de salida a partir de la cual se para con `ParadaL::Revisar`.
+    pub revisar: usize,
 }
 
 impl Salida for SalidaU16 {
@@ -145,6 +151,9 @@ impl Salida for SalidaU16 {
     fn limpio(&self) -> bool {
         self.v.len() >= self.ultima + VENTANA
     }
+    fn revisar(&self) -> bool {
+        self.v.len() >= self.revisar
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +163,8 @@ pub enum ParadaL {
     SinEspacio,
     /// Ventana limpia de marcadores (solo si se pidió).
     Limpio,
+    /// La salida ha llegado a la longitud pedida para revisar los marcadores.
+    Revisar,
     EobDesconocido,
 }
 
@@ -211,6 +222,9 @@ pub fn inflar_lento<S: Salida>(
                 if parar_limpio && out.limpio() {
                     return Ok(ParadaL::Limpio);
                 }
+                if out.revisar() {
+                    return Ok(ParadaL::Revisar);
+                }
                 if st.fijas && out.progresar_fijo(&mut st.l, inp, lim_simbolo) {
                     continue;
                 }
@@ -265,7 +279,7 @@ mod pruebas_fijas {
         poner(0, 7); // fin de bloque
         entrada.extend_from_slice(&[0; 16]);
         let mut l = Lector { bb: 0, nb: 0, pos: 0 };
-        let mut out = SalidaU16 { v: vec![1; VENTANA], ultima: 6, tope: VENTANA + 2048 };
+        let mut out = SalidaU16 { v: vec![1; VENTANA], ultima: 6, tope: VENTANA + 2048, revisar: usize::MAX };
         out.v[5] = 1234;
         assert!(out.progresar_fijo(&mut l, &entrada, 24));
         assert_eq!(l.bits(), 25);

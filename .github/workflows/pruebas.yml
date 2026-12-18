@@ -1,0 +1,19 @@
+name: pruebas
+on:
+  push:
+    branches: [prueba-mac]
+permissions:
+  contents: read
+jobs:
+  pruebas:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc -vV
+      - run: cargo build --release --locked -p pdfinitivo-arena
+      - run: cargo test --release --locked --no-fail-fast

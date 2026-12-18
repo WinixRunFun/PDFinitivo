@@ -39,56 +39,189 @@ fn repartir(segs: &[[f32; 4]], alto: usize, nf: usize, hilos: usize) -> Vec<Vec<
 
 /// Dibuja la lista. `fondo`: color opaco inicial (la página), o `None` para fondo transparente.
 pub fn renderizar(lista: &Lista, fondo: Option<[f32; 3]>, hilos: usize) -> Vec<Px> {
-    let (w, h) = (lista.ancho as usize, lista.alto as usize);
-    if w == 0 || h == 0 {
-        return Vec::new();
+    let mut l = Lienzo::new(lista.ancho as usize, lista.alto as usize, fondo, hilos);
+    l.pintar(lista);
+    l.terminar()
+}
+
+/// Página a medio pintar. Una lista de órdenes se puede pintar entera de una vez o partida en
+/// varias listas consecutivas, cada una con sus recortes y grupos cerrados: el resultado es el
+/// mismo, y cada trozo se puede liberar en cuanto está pintado.
+pub struct Lienzo {
+    w: usize,
+    h: usize,
+    alto_franja: usize,
+    hilos: usize,
+    ini: Px,
+    franjas: Vec<Option<Vec<Px>>>,
+}
+
+impl Lienzo {
+    pub fn new(w: usize, h: usize, fondo: Option<[f32; 3]>, hilos: usize) -> Lienzo {
+        let ini = match fondo {
+            Some(c) => [c[0], c[1], c[2], 1.0],
+            None => [0.0; 4],
+        };
+        let alto_franja = if hilos <= 1 { h.max(1) } else { (h / (hilos * 2)).clamp(8, 128) };
+        let nf = if w == 0 { 0 } else { h.div_ceil(alto_franja) };
+        // Las franjas se crean cuando hay algo que pintar en ellas.
+        Lienzo { w, h, alto_franja, hilos, ini, franjas: (0..nf).map(|_| None).collect() }
     }
-    let alto_franja = if hilos <= 1 { h } else { (h / (hilos * 2)).clamp(8, 128) };
-    let nf = h.div_ceil(alto_franja);
-    // Para una lista larga de formas pequeñas, evitar que cada franja
-    // inspeccione cada forma. Los cambios de estado siempre pasan a todas.
-    // Si hay mucho solapamiento, usar el recorrido completo para acotar memoria.
-    let mut seleccion = None;
-    if nf > 1 && lista.ordenes.len() >= 16384 {
-        let mut ids = vec![Vec::new(); nf];
-        let mut presupuesto = lista.ordenes.len().saturating_mul(4);
-        for (i, o) in lista.ordenes.iter().enumerate() {
-            let (a, b) = if let Orden::Pintar { forma, .. } = o {
-                let c = caja_entera(forma.caja);
-                let a = (c[1].max(0) as usize / alto_franja).min(nf);
-                let b = (c[3].max(0) as usize).div_ceil(alto_franja).min(nf).max(a);
-                (a, b)
-            } else { (0, nf) };
-            if b - a > presupuesto { ids.clear(); break; }
-            presupuesto -= b-a;
-            for f in &mut ids[a..b] { f.push(i); }
-        }
-        if !ids.is_empty() { seleccion = Some(ids); }
-    }
-    // Formas grandes: sus segmentos se reparten por franjas de antemano.
-    let repartos: Vec<Option<Vec<Vec<u32>>>> = lista
-        .ordenes
-        .iter()
-        .map(|o| match o {
-            Orden::Pintar { forma, .. } | Orden::Recortar { forma, .. } if forma.segs.len() >= 20_000 && nf > 1 => {
-                Some(repartir(&forma.segs, alto_franja, nf, hilos))
+
+    /// Qué órdenes toca cada franja (`None`: todas) y el reparto de las formas grandes.
+    fn preparar(&self, lista: &Lista) -> (Option<Vec<Vec<usize>>>, Repartos) {
+        let (alto_franja, nf) = (self.alto_franja, self.franjas.len());
+        // Para una lista larga de formas pequeñas, evitar que cada franja
+        // inspeccione cada forma. Los cambios de estado siempre pasan a todas.
+        // Si hay mucho solapamiento, usar el recorrido completo para acotar memoria.
+        let mut seleccion = None;
+        if nf > 1 && lista.ordenes.len() >= 16384 {
+            let mut ids = vec![Vec::new(); nf];
+            let mut presupuesto = lista.ordenes.len().saturating_mul(4);
+            for (i, o) in lista.ordenes.iter().enumerate() {
+                let (a, b) = if let Orden::Pintar { forma, .. } = o {
+                    let c = caja_entera(forma.caja);
+                    let a = (c[1].max(0) as usize / alto_franja).min(nf);
+                    let b = (c[3].max(0) as usize).div_ceil(alto_franja).min(nf).max(a);
+                    (a, b)
+                } else { (0, nf) };
+                if b - a > presupuesto { ids.clear(); break; }
+                presupuesto -= b-a;
+                for f in &mut ids[a..b] { f.push(i); }
             }
-            _ => None,
-        })
-        .collect();
-    let franjas = crate::hilos::mapear(nf, hilos, |i| {
-        let y0 = i * alto_franja;
-        let hb = alto_franja.min(h - y0);
-        let mut f = Franja::new(w, y0 as i32, hb);
-        f.reparto = Some((&repartos, i));
-        f.lista_raiz = lista as *const Lista;
-        f.dibujar(lista, fondo, seleccion.as_ref().map(|s| s[i].as_slice()))
-    });
-    let mut out = Vec::with_capacity(w * h);
-    for f in franjas {
-        out.extend_from_slice(&f);
+            if !ids.is_empty() { seleccion = Some(ids); }
+        }
+        // Formas grandes: sus segmentos se reparten por franjas de antemano.
+        let repartos = lista
+            .ordenes
+            .iter()
+            .map(|o| match o {
+                Orden::Pintar { forma, .. } | Orden::Recortar { forma, .. } if forma.segs.len() >= 20_000 && nf > 1 => {
+                    Some(repartir(&forma.segs, alto_franja, nf, self.hilos))
+                }
+                _ => None,
+            })
+            .collect();
+        (seleccion, repartos)
     }
-    out
+
+    /// Pinta en la franja `i` las órdenes `sel` de la lista (`None`: todas).
+    fn pintar_franja(&self, i: usize, base: Option<Vec<Px>>, lista: &Lista, repartos: &Repartos, sel: Option<&[usize]>) -> Option<Vec<Px>> {
+        if sel.is_some_and(|s| s.is_empty()) {
+            return base;
+        }
+        let y0 = i * self.alto_franja;
+        let hb = self.alto_franja.min(self.h - y0);
+        let base = base.unwrap_or_else(|| vec![self.ini; self.w * hb]);
+        let mut f = Franja::new(self.w, y0 as i32, hb);
+        f.reparto = Some((repartos, i));
+        f.lista_raiz = lista as *const Lista;
+        Some(f.dibujar_sobre(lista, base, sel))
+    }
+
+    pub fn pintar(&mut self, lista: &Lista) {
+        let nf = self.franjas.len();
+        if nf == 0 || lista.ordenes.is_empty() {
+            return;
+        }
+        let (seleccion, repartos) = self.preparar(lista);
+        let bases: Vec<std::sync::Mutex<Option<Vec<Px>>>> =
+            std::mem::take(&mut self.franjas).into_iter().map(std::sync::Mutex::new).collect();
+        self.franjas = (0..nf).map(|_| None).collect();
+        let nuevas = crate::hilos::mapear(nf, self.hilos, |i| {
+            let base = bases[i].lock().unwrap().take();
+            self.pintar_franja(i, base, lista, &repartos, seleccion.as_ref().map(|s| s[i].as_slice()))
+        });
+        self.franjas = nuevas;
+    }
+
+    /// Pinta listas consecutivas a medida que `productor` las entrega con la función que
+    /// recibe. Cada franja tiene su hilo y pinta sus órdenes en el orden de entrega, sin
+    /// esperar a las demás; una lista se libera cuando la han pintado todas las franjas que
+    /// toca. La entrega se bloquea si alguna franja va más de una lista por detrás.
+    pub fn pintar_en_flujo<R>(&mut self, productor: impl FnOnce(&dyn Fn(Lista)) -> R) -> R {
+        let nf = self.franjas.len();
+        if nf <= 1 {
+            let yo = std::cell::RefCell::new(&mut *self);
+            return productor(&|lista| yo.borrow_mut().pintar(&lista));
+        }
+        /// Listas entregadas que alguna franja no ha terminado de pintar.
+        type Vivos = (std::sync::Mutex<usize>, std::sync::Condvar);
+        struct Tramo<'v> {
+            lista: Lista,
+            repartos: Repartos,
+            vivos: &'v Vivos,
+        }
+        impl Drop for Tramo<'_> {
+            fn drop(&mut self) {
+                *self.vivos.0.lock().unwrap() -= 1;
+                self.vivos.1.notify_all();
+            }
+        }
+        const MAX_VIVOS: usize = 4;
+        let vivos: Vivos = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+        let vivos = &vivos;
+        type Envio<'v> = (Arc<Tramo<'v>>, Option<Vec<usize>>);
+        let bases: Vec<Option<Vec<Px>>> = std::mem::replace(&mut self.franjas, (0..nf).map(|_| None).collect());
+        let yo = &*self;
+        let (r, nuevas) = std::thread::scope(|s| {
+            let mut txs = Vec::with_capacity(nf);
+            let mut hilos = Vec::with_capacity(nf);
+            for (i, mut px) in bases.into_iter().enumerate() {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Envio>(1);
+                txs.push(tx);
+                hilos.push(s.spawn(move || {
+                    for (t, sel) in rx {
+                        px = yo.pintar_franja(i, px.take(), &t.lista, &t.repartos, sel.as_deref());
+                    }
+                    px
+                }));
+            }
+            let r = productor(&|lista: Lista| {
+                if lista.ordenes.is_empty() {
+                    return;
+                }
+                let (seleccion, repartos) = yo.preparar(&lista);
+                {
+                    // Una franja atrasada retiene su lista: no dejar que se acumulen.
+                    let mut g = vivos.0.lock().unwrap();
+                    while *g >= MAX_VIVOS { g = vivos.1.wait(g).unwrap(); }
+                    *g += 1;
+                }
+                let t = Arc::new(Tramo { lista, repartos, vivos });
+                match seleccion {
+                    Some(ids) => {
+                        for (tx, sel) in txs.iter().zip(ids) {
+                            if !sel.is_empty() {
+                                let _ = tx.send((t.clone(), Some(sel)));
+                            }
+                        }
+                    }
+                    None => {
+                        for tx in &txs {
+                            let _ = tx.send((t.clone(), None));
+                        }
+                    }
+                }
+            });
+            drop(txs);
+            (r, hilos.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>())
+        });
+        self.franjas = nuevas;
+        r
+    }
+
+    pub fn terminar(self) -> Vec<Px> {
+        let mut out = Vec::with_capacity(self.w * self.h);
+        // Por valor: cada franja se libera en cuanto está copiada.
+        for (i, f) in self.franjas.into_iter().enumerate() {
+            match f {
+                Some(f) => out.extend_from_slice(&f),
+                None => out.resize(out.len() + self.w * self.alto_franja.min(self.h - i * self.alto_franja), self.ini),
+            }
+        }
+        out
+    }
 }
 
 /// Como `renderizar`, en un solo hilo y sobre una región (para máscaras dentro de una franja).
@@ -110,9 +243,12 @@ struct Recorte {
     caja: [i32; 4],
 }
 
+/// Por cada orden, sus segmentos repartidos por franja, si la forma es grande.
+type Repartos = Vec<Option<Vec<Vec<u32>>>>;
+
 struct Franja<'r> {
     /// Segmentos repartidos por franja (por orden) y el índice de esta franja.
-    reparto: Option<(&'r Vec<Option<Vec<Vec<u32>>>>, usize)>,
+    reparto: Option<(&'r Repartos, usize)>,
     lista_raiz: *const Lista,
     w: usize,
     y0: i32,
@@ -318,8 +454,13 @@ impl<'r> Franja<'r> {
             Some(c) => [c[0], c[1], c[2], 1.0],
             None => [0.0; 4],
         };
+        self.dibujar_sobre(lista, vec![ini; self.w * self.h], indices)
+    }
+
+    /// Pinta la lista sobre unos píxeles ya empezados (los de la franja) y los devuelve.
+    fn dibujar_sobre(&mut self, lista: &Lista, base: Vec<Px>, indices: Option<&[usize]>) -> Vec<Px> {
         let caja = self.caja_franja();
-        self.capas.push(Capa { px: vec![ini; self.w * self.h], caja, fondo: None });
+        self.capas.push(Capa { px: base, caja, fondo: None });
         // Recortes que caen enteros fuera de la franja: se cuentan para saber cuándo saltar.
         let mut saltando = 0usize;
         for i in 0..indices.map_or(lista.ordenes.len(), |v| v.len()) {

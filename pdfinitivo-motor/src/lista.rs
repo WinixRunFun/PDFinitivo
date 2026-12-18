@@ -122,3 +122,20 @@ impl Lista {
         Lista { ordenes: Vec::new(), ancho, alto }
     }
 }
+
+/// Destruye las órdenes repartiendo el trabajo: los contornos de una página grande también
+/// cuestan al liberarlos.
+pub fn liberar(mut ordenes: Vec<Orden>, hilos: usize) {
+    if hilos > 1 && ordenes.len() >= 65536 {
+        let paso = ordenes.len().div_ceil(hilos);
+        std::thread::scope(|s| {
+            for parte in ordenes.chunks_mut(paso) {
+                s.spawn(move || {
+                    for o in parte {
+                        *o = Orden::FinRecorte;
+                    }
+                });
+            }
+        });
+    }
+}

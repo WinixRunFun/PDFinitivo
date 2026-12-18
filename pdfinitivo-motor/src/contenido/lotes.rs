@@ -2,6 +2,7 @@
 //! Un corte solo es una propuesta. Cada bloque se valida desde su inicio real,
 //! con todos sus objetos cerrados. Si falla uno, se interpreta la página de siempre.
 use super::*;
+use crate::composicion::Lienzo;
 use crate::hilos::mapear;
 
 const PASO: usize = 1 << 20;
@@ -132,13 +133,165 @@ fn resumir(d: &[u8]) -> Option<Resumen<'_>> {
 impl<'d> Interprete<'d> {
     /// Solo para el intérprete nuevo de la página. El llamante consume su
     /// lista, nunca reutiliza el estado gráfico final.
-    pub(crate) fn ejecutar_pagina(&mut self, d: &[u8]) {
-        if self.hilos < 2 || d.len() < 4 * PASO || !self.por_lotes(d, PASO) {
+    pub(crate) fn ejecutar_pagina(&mut self, d: &[u8], lienzo: &mut Lienzo) {
+        if self.hilos < 2 || d.len() < 4 * PASO || !self.por_lotes(d, PASO, Some(lienzo)) {
             self.ejecutar(d);
         }
     }
 
-    fn por_lotes(&mut self, d: &[u8], paso: usize) -> bool {
+    /// Los glifos de tipo 3 pueden ejecutar contenido arbitrario.
+    fn hay_tipo3(&self) -> bool {
+        if let Some(fs) = self.doc.get(&self.est.recursos, b"Font").dic() {
+            for (_, o) in fs.iter() {
+                if let Some(f) = self.doc.resolver(o).dic() {
+                    if self.doc.get(f, b"Subtype").nombre() == Some(&b"Type3"[..]) { return true; }
+                }
+            }
+        }
+        false
+    }
+
+    /// Página cuyo contenido es `previo`, ya decodificado, seguido de un flujo Flate grande,
+    /// `crudo`: se descomprime, se
+    /// interpreta por lotes y se pinta a la vez, sin tener nunca el contenido entero ni todas
+    /// sus órdenes en memoria. Devuelve `false`, sin haber pintado nada, si no es aplicable.
+    ///
+    /// Los lotes se validan según llegan. Si uno no pasa, lo anterior ya está pintado con su
+    /// estado exacto, y el resto de la página se interpreta de seguido desde ese estado.
+    pub(crate) fn pagina_en_flujo(&mut self, previo: Vec<u8>, crudo: &[u8], soltar: pdfinitivo_inflate::Soltar, lienzo: &mut Lienzo) -> bool {
+        self.pagina_en_flujo_con(previo, crudo, soltar, lienzo, PASO)
+    }
+
+    fn pagina_en_flujo_con(&mut self, previo: Vec<u8>, crudo: &[u8], soltar: pdfinitivo_inflate::Soltar, lienzo: &mut Lienzo, paso: usize) -> bool {
+        use std::collections::BTreeMap;
+        use std::sync::{Condvar, Mutex};
+        if self.hilos < 2 || self.hay_tipo3() { return false; }
+        struct Cola {
+            trozos: BTreeMap<u64, Vec<u8>>,
+            /// El descompresor espera antes de entregar más allá de esta posición.
+            tope: u64,
+            fin: bool,
+        }
+        let hilos = self.hilos;
+        let objetivo = 2 * hilos * paso;
+        let cola = Mutex::new(Cola { trozos: BTreeMap::new(), tope: 3 * objetivo as u64, fin: false });
+        let cv = Condvar::new();
+        let traza = std::env::var_os("PDFINITIVO_TRAZA").is_some();
+        let t = std::time::Instant::now();
+        let (ancho, alto) = (self.lista.ancho, self.lista.alto);
+        let nuevo = || Self::new(self.doc, self.caches, ancho, alto, self.ctm_base, self.est.recursos.clone());
+        let lotes = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _ = pdfinitivo_inflate::zlib_paralelo_soltando(crudo, hilos, &|off, b| {
+                    if b.is_empty() { return; }
+                    let mut g = cola.lock().unwrap();
+                    while off > g.tope { g = cv.wait(g).unwrap(); }
+                    drop(g);
+                    let v = b.to_vec();
+                    let mut g = cola.lock().unwrap();
+                    g.trozos.insert(off, v);
+                    cv.notify_all();
+                }, soltar);
+                cola.lock().unwrap().fin = true;
+                cv.notify_all();
+            });
+            lienzo.pintar_en_flujo(|entregar| {
+                // `frontera` y `procesado` cuentan bytes del flujo, sin `previo`.
+                let mut pendiente_previo = previo.len();
+                let mut buf: Vec<u8> = previo;
+                let (mut frontera, mut procesado) = (0u64, 0u64);
+                let mut minimo = objetivo;
+                let mut prefijo = nuevo();
+                let (mut roto, mut fin, mut lotes) = (false, false, 0usize);
+                loop {
+                    // Juntar lo que haya llegado seguido, hasta tener un grupo o el final.
+                    while !fin && (roto || buf.len() < minimo) {
+                        let mut g = cola.lock().unwrap();
+                        // Antes de esperar, dejar paso a lo que ya cabe.
+                        g.tope = procesado + (3 * objetivo.max(minimo)) as u64;
+                        cv.notify_all();
+                        let mut llegados = Vec::new();
+                        loop {
+                            let mut juntado = buf.len();
+                            while let Some(e) = g.trozos.first_entry() {
+                                if *e.key() != frontera || (!roto && juntado >= minimo) { break; }
+                                juntado += e.get().len();
+                                let v = e.remove();
+                                frontera += v.len() as u64;
+                                llegados.push(v);
+                            }
+                            if !llegados.is_empty() { break; }
+                            if g.fin { fin = true; break; }
+                            g = cv.wait(g).unwrap();
+                        }
+                        if roto { procesado = frontera; }
+                        g.tope = procesado + (3 * objetivo.max(minimo)) as u64;
+                        drop(g);
+                        cv.notify_all();
+                        for v in llegados { buf.extend_from_slice(&v); }
+                    }
+                    if fin { buf.push(b'\n'); }
+                    if roto {
+                        let mut it = nuevo();
+                        it.est = prefijo.est.clone();
+                        it.ejecutar(&buf);
+                        entregar(it.lista);
+                        break;
+                    }
+                    let partes = dividir(&buf, paso);
+                    // Sin llegar al final, la última parte puede estar a medias.
+                    let usar = if fin { partes.len() } else { partes.len() - 1 };
+                    if usar == 0 {
+                        minimo = buf.len() + objetivo;
+                        cola.lock().unwrap().tope = procesado + (3 * minimo) as u64;
+                        cv.notify_all();
+                        continue;
+                    }
+                    minimo = objetivo;
+                    let resumenes = mapear(usar, hilos, |i| resumir(partes[i]));
+                    let mut estados = Vec::with_capacity(usar);
+                    for r in &resumenes {
+                        let Some(r) = r else { roto = true; break; };
+                        estados.push(prefijo.est.clone());
+                        for op in r.iter().flatten() { prefijo.ejecutar(op); }
+                    }
+                    let validos = estados.len();
+                    let mut grupos = mapear(validos, hilos, |i| {
+                        let mut it = nuevo();
+                        it.est = estados[i].clone();
+                        if partes[i].len() <= 2 * paso { it.hilos = 1; }
+                        it.ejecutar(partes[i]);
+                        it.lista.ordenes
+                    });
+                    let mut lista = Lista::new(ancho, alto);
+                    lista.ordenes.reserve_exact(grupos.iter().map(Vec::len).sum());
+                    for g in &mut grupos { lista.ordenes.append(g); }
+                    entregar(lista);
+                    lotes += validos;
+                    let usado: usize = partes[..validos].iter().map(|p| p.len()).sum();
+                    drop(resumenes);
+                    buf.drain(..usado);
+                    let de_previo = usado.min(pendiente_previo);
+                    pendiente_previo -= de_previo;
+                    procesado += (usado - de_previo) as u64;
+                    if fin {
+                        if buf.is_empty() { break; }
+                        // Lo que queda tras un lote no válido ya lleva su salto de línea final.
+                        buf.pop();
+                    }
+                }
+                lotes
+            })
+        });
+        if traza {
+            eprintln!("en flujo: {lotes} lotes; descompresión, interpretación y pintado {:?}", t.elapsed());
+        }
+        true
+    }
+
+    /// Con `lienzo`, cada grupo de lotes se pinta y se libera antes de interpretar el
+    /// siguiente, y `self.lista` queda vacía. Sin él, las órdenes se acumulan en `self.lista`.
+    fn por_lotes(&mut self, d: &[u8], paso: usize, lienzo: Option<&mut Lienzo>) -> bool {
         let partes = dividir(d, paso);
         if partes.len() < 2 { return false; }
         let n = partes.len();
@@ -146,14 +299,7 @@ impl<'d> Interprete<'d> {
         let t = std::time::Instant::now();
         let resumenes = mapear(n, self.hilos, |i| resumir(partes[i]));
         if resumenes.iter().any(Option::is_none) { return false; }
-        // Los glifos de tipo 3 pueden ejecutar contenido arbitrario.
-        if let Some(fs) = self.doc.get(&self.est.recursos, b"Font").dic() {
-            for (_, o) in fs.iter() {
-                if let Some(f) = self.doc.resolver(o).dic() {
-                    if self.doc.get(f, b"Subtype").nombre() == Some(&b"Type3"[..]) { return false; }
-                }
-            }
-        }
+        if self.hay_tipo3() { return false; }
         let nuevo = || Self::new(self.doc, self.caches, self.lista.ancho, self.lista.alto,
             self.ctm_base, self.est.recursos.clone());
         let mut prefijo = nuevo();
@@ -164,19 +310,45 @@ impl<'d> Interprete<'d> {
         }
         let t1 = t.elapsed();
         let mayor = (0..n).max_by_key(|&i| partes[i].len()).unwrap();
-        let mut grupos = mapear(n, self.hilos, |i| {
-            let mut it = nuevo();
-            it.est = estados[i].clone();
-            if i != mayor { it.hilos = 1; }
-            it.ejecutar(partes[i]);
-            it.lista.ordenes
-        });
+        let interpretar = |ini: usize, fin: usize| {
+            mapear(fin - ini, self.hilos, |k| {
+                let i = ini + k;
+                let mut it = nuevo();
+                it.est = estados[i].clone();
+                if i != mayor { it.hilos = 1; }
+                it.ejecutar(partes[i]);
+                it.lista.ordenes
+            })
+        };
+        match lienzo {
+            None => {
+                let mut grupos = interpretar(0, n);
+                self.lista.ordenes.reserve_exact(grupos.iter().map(Vec::len).sum());
+                for g in &mut grupos { self.lista.ordenes.append(g); }
+            }
+            // Cada lote deja sus recortes y grupos cerrados, así que la página se puede pintar
+            // por tramos, y cada grupo se pinta y se libera mientras se interpreta el siguiente.
+            Some(l) => {
+                let (ancho, alto, hilos) = (self.lista.ancho, self.lista.alto, self.hilos);
+                let por_grupo = 2 * hilos;
+                l.pintar_en_flujo(|entregar| {
+                    let mut ini = 0;
+                    while ini < n {
+                        let fin = n.min(ini + por_grupo);
+                        let mut grupos = interpretar(ini, fin);
+                        let mut lista = Lista::new(ancho, alto);
+                        lista.ordenes.reserve_exact(grupos.iter().map(Vec::len).sum());
+                        for g in &mut grupos { lista.ordenes.append(g); }
+                        entregar(lista);
+                        ini = fin;
+                    }
+                });
+            }
+        }
         let t2 = t.elapsed();
-        self.lista.ordenes.reserve_exact(grupos.iter().map(Vec::len).sum());
-        for g in &mut grupos { self.lista.ordenes.append(g); }
         if traza {
-            eprintln!("{} lotes, resumen y prefijos {:?}, interpretación {:?}, unión {:?}",
-                n, t1, t2-t1, t.elapsed()-t2);
+            eprintln!("{} lotes, resumen y prefijos {:?}, interpretación y pintado {:?}",
+                n, t1, t2-t1);
         }
         true
     }
@@ -211,13 +383,112 @@ mod pruebas {
             it
         };
         let (mut a, mut b) = (nuevo(), nuevo());
-        if !a.por_lotes(d, paso) {
+        if !a.por_lotes(d, paso, None) {
             return None;
         }
         b.ejecutar(d);
         let (pa, pb) = (renderizar(&a.lista, Some([1.0; 3]), 1), renderizar(&b.lista, Some([1.0; 3]), 1));
         assert!(pb.iter().any(|p| p[0] < 0.9), "la página de prueba no pinta nada");
         Some(a.lista.ordenes.len() == b.lista.ordenes.len() && pa == pb)
+    }
+
+    /// Flujo zlib con bloques sin comprimir.
+    fn zlib_almacenado(d: &[u8]) -> Vec<u8> {
+        let mut z = vec![0x78, 0x01];
+        let n = d.len().div_ceil(60000).max(1);
+        for i in 0..n {
+            let c = &d[i * 60000..d.len().min((i + 1) * 60000)];
+            z.push((i + 1 == n) as u8);
+            z.extend((c.len() as u16).to_le_bytes());
+            z.extend((!(c.len() as u16)).to_le_bytes());
+            z.extend_from_slice(c);
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in d {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        z.extend(((b << 16) | a).to_be_bytes());
+        z
+    }
+
+    /// Pinta `previo` + `d` en flujo y de la manera normal. ¿Sale la misma imagen?
+    fn en_flujo_coincide(previo: &[u8], d: &[u8], paso: usize) -> bool {
+        let doc = Documento::desde_bytes(b"%PDF-1.6\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF".to_vec()).unwrap();
+        let nm = |s: &[u8]| Objeto::Nombre(Nombre::nuevo(s));
+        let fuente = Objeto::Dic(Dic::nuevo(vec![
+            (Nombre::nuevo(b"Type"), nm(b"Font")),
+            (Nombre::nuevo(b"Subtype"), nm(b"Type1")),
+            (Nombre::nuevo(b"BaseFont"), nm(b"Helvetica")),
+        ]));
+        let fuentes = Dic::nuevo(vec![(Nombre::nuevo(b"F1"), fuente.clone()), (Nombre::nuevo(b"F2"), fuente)]);
+        let recursos = Dic::nuevo(vec![(Nombre::nuevo(b"Font"), Objeto::Dic(fuentes))]);
+        let caches = Caches::default();
+        let nuevo = || {
+            let mut it = Interprete::new(&doc, &caches, 80, 80, Matriz::ID, recursos.clone());
+            it.hilos = 3;
+            it
+        };
+        let mut l = Lienzo::new(80, 80, Some([1.0; 3]), 3);
+        let mut a = nuevo();
+        assert!(a.pagina_en_flujo_con(previo.to_vec(), &zlib_almacenado(d), None, &mut l, paso));
+        assert!(a.lista.ordenes.is_empty());
+        let mut b = nuevo();
+        let mut todo = previo.to_vec();
+        todo.extend_from_slice(d);
+        todo.push(b'\n');
+        b.ejecutar(&todo);
+        let pb = renderizar(&b.lista, Some([1.0; 3]), 3);
+        assert!(pb.iter().any(|p| p[0] < 0.9), "la página de prueba no pinta nada");
+        l.terminar() == pb
+    }
+
+    #[test]
+    fn en_flujo_sale_la_misma_imagen() {
+        // Estados que pasan de un lote a otro, con el contenido repetido para que haya
+        // varios grupos, y con parte del contenido en un flujo anterior.
+        for antes in ["1 0 0 rg", "0.9 SC 0 1 0 RG", "/F1 18 Tf", "8 w -3 w", "q 0 1 0 rg 9 w Q", "% nota\n0 0 1 rg"] {
+            let p = pagina(antes);
+            let largo = p.repeat(40);
+            for paso in [150, 400, 5000] {
+                assert!(en_flujo_coincide(b"", &p, paso), "{antes} {paso}");
+                assert!(en_flujo_coincide(b"", &largo, paso), "largo {antes} {paso}");
+                assert!(en_flujo_coincide(&p, &largo, paso), "previo {antes} {paso}");
+                assert!(en_flujo_coincide(b"0 0 1 rg 3 w\n", &p, paso), "previo corto {antes} {paso}");
+            }
+        }
+    }
+
+    #[test]
+    fn en_flujo_un_lote_dudoso_sigue_de_seguido() {
+        // Lo que los lotes rechazan no impide pintar: desde ahí se interpreta de seguido.
+        for antes in [
+            "1 0 0 rg sc", "q", "1 0 0 1 5 5 cm", "0 0 40 40 re W n", "[3 2] 0 d", "BT", "1 Tr", "(sin cerrar", "<< /A 1 >>", "/Otro cs", "] 0 g",
+        ] {
+            let p = pagina(antes);
+            let mut largo = pagina("0 1 0 rg").repeat(10);
+            largo.extend_from_slice(&p);
+            largo.extend_from_slice(&pagina("2 w").repeat(10));
+            for paso in [150, 400] {
+                assert!(en_flujo_coincide(b"", &p, paso), "{antes} {paso}");
+                assert!(en_flujo_coincide(b"", &largo, paso), "largo {antes} {paso}");
+            }
+        }
+    }
+
+    #[test]
+    fn en_flujo_sin_datos_o_con_datos_rotos() {
+        let doc = Documento::desde_bytes(b"%PDF-1.6\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF".to_vec()).unwrap();
+        let caches = Caches::default();
+        for crudo in [&b""[..], &b"\x78\x01\xff\xff\xff"[..], &zlib_almacenado(b"")[..]] {
+            let mut it = Interprete::new(&doc, &caches, 40, 40, Matriz::ID, Dic::nuevo(vec![]));
+            it.hilos = 3;
+            let mut l = Lienzo::new(40, 40, Some([1.0; 3]), 3);
+            assert!(it.pagina_en_flujo_con(b"0 0 20 20 re f\n".to_vec(), crudo, None, &mut l, 150));
+            let px = l.terminar();
+            assert_eq!(px.len(), 1600);
+            assert!(px.iter().any(|p| p[0] < 0.5), "lo anterior al flujo roto se pinta");
+        }
     }
 
     const RELLENO: &str = "q 0 0 1 1 re f Q\n";

@@ -196,7 +196,7 @@ fn decodificar_reducida(it: &Interprete, s: &Arc<Stream>, p: &Params, v: &Ventan
     // Muchos datos, 8 bits, Flate sin predictor: reducción en streaming.
     if solo_flate && p.bpc == 8 && (fila as u64) * (p.h as u64) > 64 << 20 {
         let crudo = it.doc.crudo(s);
-        return Some(reducir_flujo(crudo, p, v, fila, it.hilos));
+        return Some(reducir_flujo(crudo, p, v, fila, it.hilos, Some(&|b| it.doc.datos.soltar(b))));
     }
     let dec = it.doc.decodificar(s);
     if dec.pendiente.is_some() {
@@ -282,7 +282,7 @@ fn sumar_borde(col: usize, bytes: &[u8], n: usize, v: &Ventana, sumas: &mut [u64
 }
 
 /// Reducción en streaming de una imagen Flate de 8 bits (sin predictor), con varios hilos.
-fn reducir_flujo(crudo: &[u8], p: &Params, v: &Ventana, fila: usize, hilos: usize) -> Reducida {
+fn reducir_flujo(crudo: &[u8], p: &Params, v: &Ventana, fila: usize, hilos: usize, soltar: pdfinitivo_inflate::Soltar) -> Reducida {
     let n = p.ncomp;
     let (tw, th) = (v.tw, v.th);
     // Sumas por fila de texels, cada una con su cerrojo.
@@ -378,7 +378,7 @@ fn reducir_flujo(crudo: &[u8], p: &Params, v: &Ventana, fila: usize, hilos: usiz
             volcar(t, &mut local, &mut local_c);
         }
     };
-    let _ = pdfinitivo_inflate::zlib_paralelo(crudo, hilos, &sumidero);
+    let _ = pdfinitivo_inflate::zlib_paralelo_soltando(crudo, hilos, &sumidero, soltar);
     let mut out = vec![0.0f32; tw * th * n];
     for ty in 0..th {
         let g = filas[ty].lock().unwrap();
@@ -426,7 +426,7 @@ fn reduccion_rgb_con_cortes_dentro_de_pixeles() {
     z.extend_from_slice(&((b << 16) | a).to_be_bytes());
     let completa = reducir_bytes(&datos, &p, &v, 3 * w);
     for hilos in [1, 4] {
-        let flujo = reducir_flujo(&z, &p, &v, 3 * w, hilos);
+        let flujo = reducir_flujo(&z, &p, &v, 3 * w, hilos, None);
         assert_eq!(flujo.v.len(), completa.v.len());
         for (i, (x, y)) in flujo.v.iter().zip(&completa.v).enumerate() {
             assert_eq!(x, y, "componente {i}, {hilos} hilos");

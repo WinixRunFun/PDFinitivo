@@ -47,14 +47,20 @@ impl Motor {
         let ctm = matriz_pagina(&pag, s);
         let traza = std::env::var_os("PDFINITIVO_TRAZA").is_some();
         let t = std::time::Instant::now();
-        let datos = contenido_pagina(&self.doc, &pag);
-        if traza {
-            eprintln!("contenido: {} bytes en {:?}", datos.len(), t.elapsed());
-        }
-        let t = std::time::Instant::now();
+        let hilos = hilos::num_hilos();
         let mut it = contenido::Interprete::new(&self.doc, &self.caches, aw, ah, ctm, pag.recursos.clone());
-        it.ejecutar_pagina(&datos);
-        let mut lista = it.lista;
+        let mut lienzo = composicion::Lienzo::new(aw as usize, ah as usize, Some([1.0, 1.0, 1.0]), hilos);
+        // Una página grande de texto y vectores se pinta por grupos, y `lista` queda vacía.
+        let en_flujo = contenido_grande(&self.doc, &pag)
+            .is_some_and(|(previo, s)| it.pagina_en_flujo(previo, self.doc.crudo(&s), Some(&|b| self.doc.datos.soltar(b)), &mut lienzo));
+        if !en_flujo {
+            let datos = contenido_pagina(&self.doc, &pag);
+            if traza {
+                eprintln!("contenido: {} bytes en {:?}", datos.len(), t.elapsed());
+            }
+            it.ejecutar_pagina(&datos, &mut lienzo);
+        }
+        let lista = it.lista;
         if std::env::var("PDFINITIVO_TRAZA").as_deref() == Ok("2") {
             for (i, o) in lista.ordenes.iter().enumerate().take(4000) {
                 match o {
@@ -74,25 +80,12 @@ impl Motor {
             eprintln!("interpretar: {} órdenes en {:?}", lista.ordenes.len(), t.elapsed());
         }
         let t = std::time::Instant::now();
-        let px = composicion::renderizar(&lista, Some([1.0, 1.0, 1.0]), hilos::num_hilos());
+        lienzo.pintar(&lista);
+        let px = lienzo.terminar();
         if traza {
             eprintln!("componer: {:?}", t.elapsed());
         }
-        // Los contornos de las páginas grandes también cuestan al liberarlos.
-        // Cada hilo destruye un tramo distinto una vez terminada la composición.
-        let hilos = hilos::num_hilos();
-        if hilos > 1 && lista.ordenes.len() >= 65536 {
-            let t = std::time::Instant::now();
-            let paso = lista.ordenes.len().div_ceil(hilos);
-            std::thread::scope(|s| {
-                for parte in lista.ordenes.chunks_mut(paso) {
-                    s.spawn(move || {
-                        for o in parte { *o = lista::Orden::FinRecorte; }
-                    });
-                }
-            });
-            if traza { eprintln!("liberar órdenes: {:?}", t.elapsed()); }
-        }
+        lista::liberar(lista.ordenes, hilos);
         Ok(Imagen { ancho: aw, alto: ah, rgb: composicion::a_rgb8(&px), pt: (w, h) })
     }
 }
@@ -129,6 +122,34 @@ pub fn matriz_pagina(p: &paginas::Pagina, s: f64) -> geom::Matriz {
         _ => geom::Matriz::new(s, 0.0, 0.0, -s, 0.0, h * s),
     };
     m0.por(&rot)
+}
+
+/// Si el contenido de la página acaba en un flujo Flate sin predictor y grande, ese flujo y
+/// el contenido ya decodificado de los anteriores: es el caso que se puede descomprimir,
+/// interpretar y pintar a la vez.
+fn contenido_grande(doc: &documento::Documento, p: &paginas::Pagina) -> Option<(Vec<u8>, std::sync::Arc<objetos::Stream>)> {
+    let c = doc.get(&p.dic, b"Contents");
+    let todos: Vec<objetos::Objeto> = match &c {
+        objetos::Objeto::Lista(l) => l.iter().map(|o| doc.resolver(o)).collect(),
+        o => vec![o.clone()],
+    };
+    let (ultimo, antes) = todos.split_last()?;
+    let s = ultimo.stream()?;
+    let filtros = doc.filtros(s);
+    let solo_flate = filtros.len() == 1
+        && matches!(filtros[0].0.bytes(), b"FlateDecode" | b"Fl")
+        && filtros[0].1.as_ref().map_or(true, |d| doc.get(d, b"Predictor").entero().unwrap_or(1) <= 1);
+    if !solo_flate || doc.crudo(s).len() < 8 << 20 {
+        return None;
+    }
+    let mut previo = Vec::new();
+    for o in antes {
+        if let Some(s) = o.stream() {
+            previo.extend_from_slice(&doc.decodificar(s).datos);
+            previo.push(b'\n');
+        }
+    }
+    Some((previo, s.clone()))
 }
 
 /// Contenido de la página: sus streams decodificados y unidos.

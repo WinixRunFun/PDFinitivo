@@ -33,8 +33,9 @@ const TOPE: usize = 24 << 20;
 const MIN_PARALELO: usize = 3 * TROZO;
 
 /// Decodificación secuencial en streaming hacia el sumidero (memoria acotada).
-pub(crate) fn secuencial_sumidero(datos: &[u8], sumidero: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<u64, Error> {
+pub(crate) fn secuencial_sumidero(datos: &[u8], sumidero: &(dyn Fn(u64, &[u8]) + Sync), soltar: Soltar) -> Result<u64, Error> {
     const BUF: usize = 4 << 20;
+    let mut suelto = 0usize;
     let mut st = Estado::nuevo(datos, 0, Bloque::Cabecera);
     let mut buf: Vec<u8> = Vec::with_capacity(VENTANA + BUF + MARGEN);
     let mut off = 0u64;
@@ -52,6 +53,14 @@ pub(crate) fn secuencial_sumidero(datos: &[u8], sumidero: &(dyn Fn(u64, &[u8]) +
                 buf.copy_within(n - v..n, 0);
                 buf.truncate(v);
                 emitido = v;
+                // La entrada ya leída no se vuelve a necesitar.
+                if let Some(f) = soltar {
+                    let pos = ((st.bits() / 8) as usize).saturating_sub(MARGEN).min(datos.len());
+                    if pos >= suelto + TROZO {
+                        f(&datos[suelto..pos]);
+                        suelto = pos;
+                    }
+                }
             }
             _ => return Ok(off),
         }
@@ -63,19 +72,29 @@ pub(crate) fn secuencial_sumidero(datos: &[u8], sumidero: &(dyn Fn(u64, &[u8]) +
 /// sola vez. Devuelve el tamaño total. Da exactamente los mismos bytes que la decodificación
 /// secuencial. Para entradas pequeñas (o `hilos <= 1`) es secuencial.
 pub fn zlib_paralelo(input: &[u8], hilos: usize, sumidero: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<u64, Error> {
+    zlib_paralelo_soltando(input, hilos, sumidero, None)
+}
+
+/// Aviso de que un tramo de la entrada ya se ha decodificado. Quien la tenga en un fichero
+/// mapeado puede devolver esas páginas al sistema. Es solo un aviso: el tramo debe seguir
+/// siendo legible, porque un trozo mal sincronizado se vuelve a leer.
+pub type Soltar<'a> = Option<&'a (dyn Fn(&[u8]) + Sync)>;
+
+/// Como [`zlib_paralelo`], avisando con `soltar` de cada tramo de entrada ya decodificado.
+pub fn zlib_paralelo_soltando(input: &[u8], hilos: usize, sumidero: &(dyn Fn(u64, &[u8]) + Sync), soltar: Soltar) -> Result<u64, Error> {
     let h = crate::cabecera_zlib(input);
     let datos = &input[h..];
     if hilos <= 1 || datos.len() < MIN_PARALELO {
-        return secuencial_sumidero(datos, sumidero);
+        return secuencial_sumidero(datos, sumidero, soltar);
     }
-    paralelo(datos, hilos, TROZO, TOPE, sumidero)
+    paralelo(datos, hilos, TROZO, TOPE, sumidero, soltar)
 }
 
 /// Para pruebas: paralelo siempre, con tamaño de trozo y tope de pieza a elegir.
 #[doc(hidden)]
 pub fn zlib_paralelo_param(input: &[u8], hilos: usize, trozo: usize, tope: usize, sumidero: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<u64, Error> {
     let h = crate::cabecera_zlib(input);
-    paralelo(&input[h..], hilos.max(1), trozo.max(64), tope.max(4 * MARGEN), sumidero)
+    paralelo(&input[h..], hilos.max(1), trozo.max(64), tope.max(4 * MARGEN), sumidero, None)
 }
 
 /// Comodidad: [`zlib_paralelo`] a un `Vec` (la salida entera en memoria).
@@ -754,7 +773,7 @@ fn emitir(t: &TareaEmit, scratch: &mut Vec<u8>, sumidero: &(dyn Fn(u64, &[u8]) +
     (ventana, r)
 }
 
-fn paralelo(datos: &[u8], hilos: usize, trozo: usize, tope: usize, sumidero: &(dyn Fn(u64, &[u8]) + Sync)) -> Result<u64, Error> {
+fn paralelo(datos: &[u8], hilos: usize, trozo: usize, tope: usize, sumidero: &(dyn Fn(u64, &[u8]) + Sync), soltar: Soltar) -> Result<u64, Error> {
     let nseg = datos.len().div_ceil(trozo).max(1);
     let ctx = Ctx {
         datos,
@@ -800,6 +819,10 @@ fn paralelo(datos: &[u8], hilos: usize, trozo: usize, tope: usize, sumidero: &(d
                     drop(g);
                     let info = TareaDec { j: t.j, k: t.k, gen: t.gen, inicio: Inicio::Analisis };
                     let (p, sig) = decodificar(&ctx, t);
+                    if let (Some(f), None) = (soltar, &sig) {
+                        let ini = (info.j * trozo).min(datos.len());
+                        f(&datos[ini..(ini + trozo).min(datos.len())]);
+                    }
                     g = coord.lock().unwrap();
                     g.integrar(&ctx, &info, p, sig);
                     g.avanzar(&ctx);

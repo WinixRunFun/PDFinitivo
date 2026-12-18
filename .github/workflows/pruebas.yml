@@ -5,15 +5,43 @@ on:
 permissions:
   contents: read
 jobs:
-  pruebas:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-14, ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  tests:
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - run: rustc -vV
-      - run: cargo build --release --locked -p pdfinitivo-arena
+      - run: rustc -vV; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
       - run: cargo test --release --locked --no-fail-fast
+  arena:
+    runs-on: macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        pdfs: [gigapixel, abismo malla, infinito, fractal babel oraculo guiones ovillo]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install numpy
+      - name: arena con el alta de PDFinitivo
+        run: |
+          git clone -q https://github.com/devruso-php-caca/pdf-arena.git arena
+          cd arena
+          git apply ../.github/alta.patch
+          sed -i '' "s/'--tag', 'v0.1.0'/'--rev', '$GITHUB_SHA'/" medir/arena.py
+          python3 medir/arena.py compilar
+          test -x lectores/bin/pdfinitivo
+      - name: generar
+        run: cd arena && for p in ${{ matrix.pdfs }}; do python3 generar.py $p --semilla 927647188; done
+      - name: medir
+        run: cd arena && for i in 1 2 3; do python3 medir/arena.py medir --lectores pdfinitivo --pdfs ${{ matrix.pdfs }}; done; ls out/medidas; tail -n 6 medir/resultados.jsonl
+      - id: n
+        run: echo "n=$(echo '${{ matrix.pdfs }}' | tr ' ' '-')" >> $GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.n.outputs.n }}
+          path: |
+            arena/out/medidas/**/*.ppm
+            arena/medir/resultados.jsonl

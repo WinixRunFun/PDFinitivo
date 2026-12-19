@@ -16,7 +16,7 @@ mod huellas;
 pub use huellas::Huellas;
 pub(crate) use huellas::transponer;
 
-fn altura(h: usize, hilos: usize) -> usize {
+pub(crate) fn altura(h: usize, hilos: usize) -> usize {
     if hilos <= 1 { h } else { (h / (hilos * 2)).clamp(8, 128) }
 }
 

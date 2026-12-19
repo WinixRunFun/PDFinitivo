@@ -84,7 +84,25 @@ impl Huellas {
         } else {
             None
         };
-        let bandas = crate::hilos::mapear(nf, hilos, |j| {
+        Ok(Self::desde_areas(w, h, hilos, hilos, caja, regla, col, alfa, |j,acc| {
+            let y = acc.y0;
+            let yf = y + acc.h as i32;
+            for (p, f) in partes.iter().enumerate() {
+                if f.caja[3] <= y as f32 || f.caja[1] >= yf as f32 {
+                    continue;
+                }
+                acc.forma_parcial(f, indices.as_ref().map(|v| v[p][j].as_slice()));
+            }
+        }))
+    }
+
+    pub(crate) fn desde_areas(
+        w: usize, h: usize, hilos: usize, equipo: usize, caja: [f32;4], regla: Regla, col: [f32;3], alfa: f32,
+        acumular: impl Fn(usize, &mut Acumulador) + Sync
+    ) -> Self {
+        let alto = altura(h,hilos);
+        let nf = h.div_ceil(alto);
+        let bandas = crate::hilos::mapear(nf, equipo, |j| {
             let [x, y, xf, yf] = inter(
                 caja_entera(caja),
                 [
@@ -101,12 +119,7 @@ impl Huellas {
             let rh = (yf - y) as usize;
             let mut acc = Acumulador::default();
             acc.preparar(x, y, rw, rh);
-            for (p, f) in partes.iter().enumerate() {
-                if f.caja[3] <= y as f32 || f.caja[1] >= yf as f32 {
-                    continue;
-                }
-                acc.forma_parcial(f, indices.as_ref().map(|v| v[p][j].as_slice()));
-            }
+            acumular(j, &mut acc);
             let mut cobertura = Vec::new();
             acc.cobertura(regla, &mut cobertura);
             let mut dst = Vec::with_capacity(rw * rh);
@@ -124,11 +137,11 @@ impl Huellas {
             }
             dst
         });
-        Ok(Self {
+        Self {
             bandas,
             alto,
             formas: 1,
-        })
+        }
     }
 
     #[allow(dead_code)] // diagnóstico

@@ -1138,7 +1138,7 @@ pub(crate) fn cobertura_partida(partes: &[Forma]) -> Cobertura {
     })
 }
 
-fn elegir_por_indice<'a>(n: usize, regla: Regla, obtener: impl Fn(usize) -> &'a [[f32;4]]) -> Cobertura {
+fn elegir_por_indice<T: AsRef<[[f32;4]]>>(n: usize, regla: Regla, obtener: impl Fn(usize) -> T) -> Cobertura {
     if regla == Regla::NoNula && n >= 1024 {
         // Grosor medio de los subcaminos: área de la caja / perímetro aproximado.
         // Se decide con una muestra para no recorrerlo todo.
@@ -1147,7 +1147,8 @@ fn elegir_por_indice<'a>(n: usize, regla: Regla, obtener: impl Fn(usize) -> &'a 
         let mut total = 0;
         let mut i = 0;
         while i < n {
-            let segs = obtener(i);
+            let muestra = obtener(i);
+            let segs = muestra.as_ref();
             if !segs.is_empty() {
                 // Área firmada y longitud del contorno.
                 let mut area = 0.0f64;

@@ -5,6 +5,9 @@ use super::*;
 use crate::composicion::Lienzo;
 use crate::hilos::mapear;
 
+#[path = "ejes.rs"]
+mod ejes;
+
 const PASO: usize = 1 << 20;
 
 // Proponer cortes tras una orden de pintado o un fin de texto. No partir
@@ -284,11 +287,12 @@ impl<'d> Interprete<'d> {
                         for op in r.iter().flatten() { prefijo.ejecutar(op); }
                     }
                     let validos = estados.len();
+                    let volumen = resumenes[..validos].iter().flatten().flat_map(|r| &r.1).map(|tr| tr.fin - tr.cortes[0]).sum::<usize>().max(1);
                     let mut grupos = mapear(validos, hilos, |i| {
                         let mut it = nuevo();
                         it.est = estados[i].clone();
                         if partes[i].len() <= 2 * paso { it.hilos = 1; }
-                        it.lote(partes[i], &resumenes[i].as_ref().unwrap().1, hilos)
+                        it.lote(partes[i], &resumenes[i].as_ref().unwrap().1, hilos, volumen)
                     });
                     let mut lista = Lista::new(ancho, alto);
                     lista.ordenes.reserve_exact(grupos.iter().map(Vec::len).sum());
@@ -340,13 +344,14 @@ impl<'d> Interprete<'d> {
         }
         let t1 = t.elapsed();
         let mayor = (0..n).max_by_key(|&i| partes[i].len()).unwrap();
+        let volumen = planes.iter().flatten().map(|tr| tr.fin - tr.cortes[0]).sum::<usize>().max(1);
         let interpretar = |ini: usize, fin: usize| {
             mapear(fin - ini, self.hilos, |k| {
                 let i = ini + k;
                 let mut it = nuevo();
                 it.est = estados[i].clone();
                 if i != mayor { it.hilos = 1; }
-                it.lote(partes[i], &planes[i], self.hilos)
+                it.lote(partes[i], &planes[i], self.hilos, volumen)
             })
         };
         match lienzo {
@@ -384,18 +389,23 @@ impl<'d> Interprete<'d> {
 
     /// Interpreta un lote validado: los trazos grandes de su plan se reparten entre hilos y
     /// las pinturas pequeñas seguidas se convierten en contribuciones por píxel. `hilos` es el
-    /// número de hilos de la página, que fija la altura de las franjas.
-    fn lote(mut self, d: &[u8], plan: &[Trazo], hilos: usize) -> Vec<Orden> {
+    /// número de hilos de la página, que fija la altura de las franjas; `volumen`, los bytes
+    /// de trazos grandes de los lotes que se interpretan a la vez, para repartir los hilos.
+    fn lote(mut self, d: &[u8], plan: &[Trazo], hilos: usize, volumen: usize) -> Vec<Orden> {
+        let activar = std::env::var_os("PDFINITIVO_SIN_HUELLAS").is_none();
+        let con_ejes = activar && std::env::var_os("PDFINITIVO_SIN_EJES").is_none();
         let mut cursor = 0;
         for tr in plan {
             self.ejecutar(&d[cursor..tr.cortes[0]]);
-            if !self.trazo_partido(d, tr) {
+            let equipo = ((tr.fin - tr.cortes[0]).saturating_mul(hilos) / volumen.max(1)).clamp(1, hilos);
+            let hecho = con_ejes && ejes::intentar(&mut self, d, tr, hilos, equipo).is_some();
+            if !hecho && !self.trazo_partido(d, tr) {
                 self.ejecutar(&d[tr.cortes[0]..tr.fin]);
             }
             cursor = tr.fin;
         }
         self.ejecutar(&d[cursor..]);
-        if std::env::var_os("PDFINITIVO_SIN_HUELLAS").is_none() {
+        if activar {
             composicion::transponer(&mut self.lista, hilos);
         }
         self.lista.ordenes

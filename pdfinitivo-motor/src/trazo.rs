@@ -51,6 +51,14 @@ pub struct Trazador<'a> {
     pasos_arco: usize,
 }
 
+pub(crate) fn rombo() -> &'static [(f64, f64); 4] {
+    static UNIDAD: std::sync::OnceLock<[(f64, f64); 4]> = std::sync::OnceLock::new();
+    UNIDAD.get_or_init(|| std::array::from_fn(|i| {
+        let a = std::f64::consts::TAU * i as f64 / 4.0;
+        (a.cos(), a.sin())
+    }))
+}
+
 impl<'a> Trazador<'a> {
     pub fn new(ap: &'a mut Aplanador, m: Matriz, e: &'a EstiloTrazo) -> Self {
         let mut hw = e.ancho * 0.5;
@@ -100,11 +108,7 @@ impl<'a> Trazador<'a> {
         if n == 4 {
             // Mismos ángulos y redondeo que el bucle general, sin reservar
             // un vector ni recalcular las funciones trigonométricas.
-            static UNIDAD: std::sync::OnceLock<[(f64, f64); 4]> = std::sync::OnceLock::new();
-            let u = UNIDAD.get_or_init(|| std::array::from_fn(|i| {
-                let a = std::f64::consts::TAU * i as f64 / 4.0;
-                (a.cos(), a.sin())
-            }));
+            let u = rombo();
             self.poligono(&u.map(|(x, y)| (c.0 + self.hw * x, c.1 + self.hw * y)));
             return;
         }

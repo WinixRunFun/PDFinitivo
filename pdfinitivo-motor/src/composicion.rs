@@ -16,8 +16,10 @@ mod huellas;
 pub use huellas::Huellas;
 pub(crate) use huellas::transponer;
 
-pub(crate) fn altura(h: usize, hilos: usize) -> usize {
-    if hilos <= 1 { h } else { (h / (hilos * 2)).clamp(8, 128) }
+/// Altura de las franjas. No depende del número de hilos: los segmentos se cortan en el borde
+/// de cada franja y el corte redondea, así que otra partición daría otros bytes.
+pub(crate) fn altura(h: usize, _hilos: usize) -> usize {
+    h.clamp(1, 32)
 }
 
 // Repartir tramos consecutivos y concatenarlos en el mismo orden conserva

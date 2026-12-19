@@ -248,7 +248,7 @@ fn directo(it: &mut Interprete, mo: &Mosaico, forma: &Arc<Forma>, cob: Cobertura
     };
     let caja_antes = it.est.caja_recorte;
     it.limitar_recorte(forma);
-    it.lista.ordenes.push(Orden::Recortar { forma: forma.clone(), regla });
+    it.lista.ordenes.push(Orden::Recortar { forma: forma.clone(), regla, funde: false });
     let datos = it.doc.decodificar(&mo.s).datos;
     for j in j0..=j1 {
         for i in i0..=i1 {

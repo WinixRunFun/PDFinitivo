@@ -631,8 +631,12 @@ impl<'d> Interprete<'d> {
 
     pub fn recortar(&mut self, forma: Forma, regla: Regla) {
         self.limitar_recorte(&forma);
-        self.lista.ordenes.push(Orden::Recortar { forma: Arc::new(forma), regla });
-        self.est.recortes += 1;
+        // Dos recortes seguidos sin `q` por medio se deshacen a la vez: basta una máscara.
+        let funde = self.est.recortes > 0;
+        self.lista.ordenes.push(Orden::Recortar { forma: Arc::new(forma), regla, funde });
+        if !funde {
+            self.est.recortes += 1;
+        }
     }
 
     /// Ajusta la caja del recorte activo con una forma nueva de recorte.
@@ -1003,6 +1007,10 @@ impl<'d> Interprete<'d> {
             return None;
         }
         let (tw, th) = (tw as usize, th as usize);
+        // Una textura mayor que el lienzo cuesta más que dibujar el formulario en su sitio.
+        if tw * th > self.lista.ancho as usize * self.lista.alto as usize {
+            return None;
+        }
         // Lo que el formulario hereda y podría usar: colores y ancho de línea.
         let clave_extra = [
             self.est.rell.rgb[0].to_bits(),

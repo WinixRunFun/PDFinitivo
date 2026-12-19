@@ -131,3 +131,34 @@ fn el_plan_solo_separa_subcaminos_puros() {
     *d.last_mut().unwrap() = b'B';
     assert!(resumir(&d, true).unwrap().1.is_empty());
 }
+
+/// Tres recortes seguidos sin `q`: queda su intersección, en una sola máscara, y `Q` la quita entera.
+#[test]
+fn recortes_seguidos_se_funden_y_se_deshacen_juntos() {
+    let documento = doc();
+    let caches = Caches::default();
+    let contenido = "q 4 4 20 20 re W n 10 0 22 32 re W n 0 16 32 16 re W n 1 0 0 rg 0 0 32 32 re f Q \
+                     0 0 1 rg 0 0 2 2 re f";
+    let mut it = Interprete::new(&documento, &caches, 32, 32, Matriz::ID, Dic::nuevo(vec![]));
+    it.ejecutar(contenido.as_bytes());
+    let fundidos: Vec<bool> = it.lista.ordenes.iter()
+        .filter_map(|o| if let Orden::Recortar { funde, .. } = o { Some(*funde) } else { None })
+        .collect();
+    assert_eq!(fundidos, [false, true, true]);
+    assert_eq!(it.lista.ordenes.iter().filter(|o| matches!(o, Orden::FinRecorte)).count(), 1);
+    for h in [1, 4] {
+        let px = renderizar(&it.lista, Some([1.0, 1.0, 1.0]), h);
+        for y in 0..32 {
+            for x in 0..32 {
+                let esperado = if (10..24).contains(&x) && (16..24).contains(&y) {
+                    [1.0, 0.0, 0.0]
+                } else if x < 2 && y < 2 {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [1.0, 1.0, 1.0]
+                };
+                assert_eq!(px[y * 32 + x][..3], esperado, "píxel ({x}, {y}), hilos {h}");
+            }
+        }
+    }
+}

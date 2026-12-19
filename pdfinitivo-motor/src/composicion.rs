@@ -264,6 +264,8 @@ struct Franja<'r> {
     y0: i32,
     h: usize,
     capas: Vec<Capa>,
+    /// Capas de grupos ya cerrados, para no pedir memoria en cada grupo.
+    libres: Vec<Vec<Px>>,
     recortes: Vec<Recorte>,
     acc: Acumulador,
     cob: Vec<f32>,
@@ -438,6 +440,7 @@ impl<'r> Franja<'r> {
             y0,
             h,
             capas: Vec::new(),
+            libres: Vec::new(),
             recortes: Vec::new(),
             acc: Acumulador::default(),
             cob: Vec::new(),
@@ -491,12 +494,15 @@ impl<'r> Franja<'r> {
                     }
                     self.pintar(forma, sub, *cob, fuente, comp);
                 }
-                Orden::Recortar { forma, regla } => {
+                Orden::Recortar { forma, regla, funde } => {
                     if saltando > 0 {
-                        saltando += 1;
+                        // El que se funde con el anterior no trae su propio FinRecorte.
+                        if !*funde {
+                            saltando += 1;
+                        }
                         continue;
                     }
-                    if !self.recortar(forma, sub, *regla) {
+                    if !self.recortar(forma, sub, *regla, *funde) {
                         saltando = 1;
                     }
                 }
@@ -513,10 +519,21 @@ impl<'r> Franja<'r> {
                         saltando += 1;
                         continue;
                     }
-                    let c = inter(inter(caja_entera(*caja), self.caja_franja()), self.caja_recorte());
+                    // Un grupo solo se ve dentro de la caja de la capa que lo recibe.
                     let base = self.capas.last().unwrap();
-                    let (px, fondo) = if *aislado {
-                        (vec![[0.0; 4]; self.w * self.h], None)
+                    let c = inter(inter(inter(caja_entera(*caja), self.caja_franja()), self.caja_recorte()), base.caja);
+                    let (px, fondo) = if vacia(&c) {
+                        // No toca esta franja: nada que reservar.
+                        (Vec::new(), None)
+                    } else if *aislado {
+                        // Fuera de su caja la capa no se lee ni se escribe: basta limpiar dentro.
+                        let mut px = self.libres.pop().unwrap_or_default();
+                        px.resize(self.w * self.h, [0.0; 4]);
+                        for y in c[1]..c[3] {
+                            let f = (y - self.y0) as usize * self.w;
+                            px[f + c[0] as usize..f + c[2] as usize].fill([0.0; 4]);
+                        }
+                        (px, None)
                     } else {
                         (base.px.clone(), Some(base.px.clone()))
                     };
@@ -538,11 +555,19 @@ impl<'r> Franja<'r> {
     }
 
     fn cerrar_grupo(&mut self, comp: &Comp) {
-        let g = self.capas.pop().unwrap();
+        let mut g = self.capas.pop().unwrap();
         let c = g.caja;
         if vacia(&c) {
             return;
         }
+        self.componer_grupo(&g, comp);
+        if g.fondo.is_none() {
+            self.libres.push(std::mem::take(&mut g.px));
+        }
+    }
+
+    fn componer_grupo(&mut self, g: &Capa, comp: &Comp) {
+        let c = g.caja;
         let (w, y0) = (self.w, self.y0);
         let mascara = comp.mascara.as_ref().map(|m| self.mascara(m));
         let dst = self.capas.last_mut().unwrap();
@@ -601,19 +626,38 @@ impl<'r> Franja<'r> {
     }
 
     /// Interseca el recorte. Devuelve false si queda vacío en esta franja.
-    fn recortar(&mut self, forma: &crate::raster::Forma, sub: Option<&[u32]>, regla: Regla) -> bool {
+    /// Con `funde`, estrecha el recorte de arriba en vez de apilar otro: fuera de su caja la
+    /// máscara no se lee nunca, así que basta multiplicar dentro de la caja nueva.
+    fn recortar(&mut self, forma: &crate::raster::Forma, sub: Option<&[u32]>, regla: Regla, funde: bool) -> bool {
         let previa = self.caja_recorte();
         let c = inter(caja_entera(forma.caja), previa);
         let (w, h) = (self.w, self.h);
+        let funde = funde && !self.recortes.is_empty();
         if vacia(&c) || forma.segs.is_empty() {
             // Recorte vacío: se apila igualmente para que FinRecorte cuadre.
-            self.recortes.push(Recorte { m: Vec::new(), caja: [0, 0, 0, 0] });
+            let vacio = Recorte { m: Vec::new(), caja: [0, 0, 0, 0] };
+            if funde {
+                *self.recortes.last_mut().unwrap() = vacio;
+            } else {
+                self.recortes.push(vacio);
+            }
             return true;
         }
         let (rw, rh) = ((c[2] - c[0]) as usize, (c[3] - c[1]) as usize);
         self.acc.preparar(c[0], c[1], rw, rh);
         self.acc.forma_parcial(forma, sub);
         self.acc.cobertura(regla, &mut self.cob);
+        if funde {
+            let r = self.recortes.last_mut().unwrap();
+            for yy in 0..rh {
+                let base = ((c[1] - self.y0) as usize + yy) * w + c[0] as usize;
+                for (v, k) in r.m[base..base + rw].iter_mut().zip(&self.cob[yy * rw..][..rw]) {
+                    *v *= k;
+                }
+            }
+            r.caja = c;
+            return true;
+        }
         let mut m = vec![0.0f32; w * h];
         let y0 = self.y0;
         let previo = self.recortes.last();

@@ -114,8 +114,9 @@ pub enum Orden {
     /// Pinturas ya rasterizadas, en orden por franja. Solo en la lista raíz.
     Huellas(Box<crate::composicion::Huellas>),
     Pintar { forma: Arc<Forma>, cob: Cobertura, fuente: Fuente, comp: Comp },
-    /// Interseca el recorte actual con una forma. Se deshace con `FinRecorte`.
-    Recortar { forma: Arc<Forma>, regla: Regla },
+    /// Interseca el recorte actual con una forma. Se deshace con `FinRecorte`, salvo si `funde`:
+    /// entonces estrecha el recorte anterior, que es del mismo nivel de `q`, y se deshace con él.
+    Recortar { forma: Arc<Forma>, regla: Regla, funde: bool },
     FinRecorte,
     /// Grupo de transparencia. `caja`: región de dispositivo que puede tocar (x0, y0, x1, y1).
     GrupoIni { caja: [f32; 4], aislado: bool, knockout: bool },

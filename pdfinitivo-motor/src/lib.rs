@@ -68,7 +68,7 @@ impl Motor {
                         let c = match fuente { lista::Fuente::Color(c) => format!("{c:?}"), _ => "pintor".into() };
                         if i % 100 == 0 || i < 5 { eprintln!("{i} pintar segs={} caja={:?} color={c} alfa={} modo={:?}", forma.segs.len(), forma.caja, comp.alfa, comp.modo); }
                     }
-                    lista::Orden::Recortar { forma, regla } if i < 400 => {
+                    lista::Orden::Recortar { forma, regla, .. } if i < 400 => {
                         eprintln!("{i} recortar segs={} caja={:?} {:?} {:?}", forma.segs.len(), forma.caja, regla, &forma.segs[..forma.segs.len().min(4)]);
                     }
                     o if i < 400 => eprintln!("{i} {}", match o { lista::Orden::FinRecorte => "fin", lista::Orden::GrupoIni { .. } => "grupo", lista::Orden::GrupoFin { .. } => "fingrupo", _ => "pintar" }),

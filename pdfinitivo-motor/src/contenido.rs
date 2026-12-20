@@ -83,6 +83,8 @@ pub struct Textura {
 pub struct Caches {
     pub(crate) malla: Mutex<Option<crate::sombreado::MallaReciente>>,
     pub texturas: Mutex<HashMap<(usize, i32, [u32; 7]), Arc<Textura>>>,
+    /// Grupos de contenido opcional apagados en la configuración por defecto (números de objeto).
+    pub capas_ocultas: std::sync::OnceLock<std::collections::HashSet<u32>>,
     pub fuentes: Mutex<HashMap<usize, Arc<crate::texto::FuentePdf>>>,
 }
 
@@ -98,6 +100,13 @@ pub struct Interprete<'d> {
     inicio: (f64, f64),
     recorte_pend: Option<Regla>,
     pub prof: u32,
+    /// Píxeles de este lienzo por píxel del dispositivo final (más de 1 dentro de la
+    /// textura de un mosaico): lo que aquí mide menos que eso ya no se ve.
+    pub sobre: f64,
+    /// Contenido marcado abierto: por cada BMC/BDC, si es él quien oculta (capa apagada).
+    marcas: Vec<bool>,
+    /// Cuántas de esas marcas ocultan: con alguna, no se pinta.
+    pub oculto: u32,
     /// CTM base del stream actual (para patrones).
     pub ctm_base: Matriz,
     // Texto
@@ -145,6 +154,9 @@ impl<'d> Interprete<'d> {
             inicio: (0.0, 0.0),
             recorte_pend: None,
             prof: 0,
+            sobre: 1.0,
+            marcas: Vec::new(),
+            oculto: 0,
             ctm_base: ctm,
             tm: Matriz::ID,
             tlm: Matriz::ID,
@@ -228,6 +240,39 @@ impl<'d> Interprete<'d> {
                 _ => None,
             }
         };
+        match kw {
+            // Contenido marcado: lo que cuelga de una capa apagada no se pinta.
+            b"BMC" | b"BDC" => {
+                let oculta = kw == b"BDC" && nombre(0) == Some(&b"OC"[..]) && {
+                    match ops.get(1) {
+                        Some(Operando::O(Objeto::Nombre(nm))) => {
+                            let props = self.doc.get(&self.est.recursos, b"Properties");
+                            props.dic().and_then(|d| d.get(nm.bytes())).is_some_and(|o| self.capa_oculta(o))
+                        }
+                        Some(Operando::O(o)) => self.capa_oculta(o),
+                        _ => false,
+                    }
+                };
+                self.marcas.push(oculta);
+                self.oculto += oculta as u32;
+                return;
+            }
+            b"EMC" => {
+                if self.marcas.pop() == Some(true) {
+                    self.oculto -= 1;
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.oculto > 0 {
+            // El estado gráfico sigue su curso; solo se quita lo que pinta.
+            match kw {
+                b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"S" | b"s" => return self.operador(b"n", &[]),
+                b"Tj" | b"TJ" | b"'" | b"\"" | b"Do" | b"sh" => return,
+                _ => {}
+            }
+        }
         match kw {
             // Estado gráfico
             b"q" => {
@@ -888,6 +933,55 @@ impl<'d> Interprete<'d> {
         Some(mm)
     }
 
+    /// ¿Está apagado este grupo de contenido opcional (o el conjunto que describe un OCMD)?
+    pub fn capa_oculta(&self, o: &Objeto) -> bool {
+        let ocultas = self.caches.capas_ocultas.get_or_init(|| {
+            let doc = self.doc;
+            let props = doc.get(&doc.raiz(), b"OCProperties");
+            let mut v = std::collections::HashSet::new();
+            let Some(props) = props.dic() else { return v };
+            let Some(d) = doc.get(props, b"D").dic().cloned() else { return v };
+            let nums = |o: Objeto| -> Vec<u32> { o.lista().map(|l| l.iter().filter_map(|x| x.referencia()).map(|r| r.num).collect()).unwrap_or_default() };
+            if doc.get(&d, b"BaseState").nombre() == Some(&b"OFF"[..]) {
+                v.extend(nums(doc.get(props, b"OCGs")));
+                for n in nums(doc.get(&d, b"ON")) {
+                    v.remove(&n);
+                }
+            }
+            v.extend(nums(doc.get(&d, b"OFF")));
+            v
+        });
+        if ocultas.is_empty() {
+            return false;
+        }
+        if let Some(r) = o.referencia() {
+            if ocultas.contains(&r.num) {
+                return true;
+            }
+        }
+        // Un OCMD: visible según la política sobre sus grupos (por defecto, con que haya uno encendido).
+        let res = self.doc.resolver(o);
+        let Some(d) = res.dic() else { return false };
+        if !d.es_tipo(b"OCMD") {
+            return false;
+        }
+        let grupos: Vec<bool> = match d.get(b"OCGs") {
+            Some(g) if g.referencia().is_some() => vec![ocultas.contains(&g.referencia().unwrap().num)],
+            Some(g) => self.doc.resolver(g).lista().map(|l| l.iter().filter_map(|x| x.referencia()).map(|r| ocultas.contains(&r.num)).collect()).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if grupos.is_empty() {
+            return false;
+        }
+        let visible = match self.doc.get(d, b"P").nombre() {
+            Some(b"AllOn") => grupos.iter().all(|&oc| !oc),
+            Some(b"AnyOff") => grupos.iter().any(|&oc| oc),
+            Some(b"AllOff") => grupos.iter().all(|&oc| oc),
+            _ => grupos.iter().any(|&oc| !oc),
+        };
+        !visible
+    }
+
     fn xobjeto(&mut self, nm: &[u8]) {
         let xo = self.doc.get(&self.est.recursos, b"XObject");
         let o = match xo.dic().and_then(|d| d.get(nm)).map(|o| self.doc.resolver(o)) {
@@ -898,6 +992,9 @@ impl<'d> Interprete<'d> {
             Some(s) => s.clone(),
             None => return,
         };
+        if s.dic.get(b"OC").is_some_and(|oc| self.capa_oculta(oc)) {
+            return;
+        }
         match self.doc.get(&s.dic, b"Subtype").nombre() {
             Some(b"Form") => self.formulario(&s, false),
             Some(b"Image") => crate::imagen::dibujar_xobjeto(self, &s),

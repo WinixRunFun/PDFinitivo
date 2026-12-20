@@ -93,7 +93,9 @@ fn mosaico(it: &mut Interprete, mo: &Mosaico, forma: &Arc<Forma>, cob: Cobertura
     if !(lx.is_finite() && ly.is_finite()) {
         return None;
     }
-    if lx.max(ly) < UMBRAL_MEDIA {
+    // Dentro de la textura de otro mosaico el umbral sigue siendo el del dispositivo: una
+    // celda que allí no llega al píxel es su color medio, por fina que sea la textura.
+    if lx.max(ly) < UMBRAL_MEDIA * it.sobre {
         let c = media(it, mo);
         if c[3] <= 0.0 {
             return None;
@@ -132,7 +134,10 @@ fn mosaico(it: &mut Interprete, mo: &Mosaico, forma: &Arc<Forma>, cob: Cobertura
     // Dispositivo → píxeles de la textura.
     let t = a_textura(mo, tw, th);
     let inv = m.inversa()?.por(&t);
-    Some(Fuente::Pintor(Arc::new(PintorMosaico { tex, inv })))
+    // Dentro de otra textura ya hay varias muestras por píxel del dispositivo: basta una
+    // por píxel de aquí cuando entre las dos se llega a las SM.
+    let muestras = ((SM as f64 / it.sobre).ceil() as usize).clamp(1, SM);
+    Some(Fuente::Pintor(Arc::new(PintorMosaico::new(tex, inv, muestras))))
 }
 
 /// Espacio del patrón → píxeles de una textura tw×th que cubre un periodo (y hacia abajo).
@@ -147,6 +152,9 @@ fn periodo(it: &Interprete, mo: &Mosaico, tw: usize, th: usize) -> Textura {
     let mut sub = Interprete::new(it.doc, it.caches, tw as u32, th as u32, t, mo.recursos.clone());
     sub.prof = it.prof + 1;
     sub.hilos = 1;
+    let m = &mo.m;
+    let lado = (m.a * mo.xs).hypot(m.b * mo.xs).max((m.c * mo.ys).hypot(m.d * mo.ys));
+    sub.sobre = it.sobre * (tw.max(th) as f64 / lado).max(1.0);
     // Copias de la celda que caen en el periodo [x0, x0+xs) × [y0, y0+ys).
     let (px0, py0) = (mo.bbox[0], mo.bbox[1]);
     let i0 = ((px0 - mo.bbox[2]) / mo.xs).floor() as i64;
@@ -157,7 +165,12 @@ fn periodo(it: &Interprete, mo: &Mosaico, tw: usize, th: usize) -> Textura {
         let datos = it.doc.decodificar(&mo.s).datos;
         for j in j0..=j1 {
             for i in i0..=i1 {
-                let ctm = Matriz::traslacion(i as f64 * mo.xs, j as f64 * mo.ys).por(&t);
+                // Las copias que solo rozan el periodo por un borde no pintan nada en él.
+                let (dx, dy) = (i as f64 * mo.xs, j as f64 * mo.ys);
+                if mo.bbox[2] + dx <= px0 || mo.bbox[0] + dx >= px0 + mo.xs || mo.bbox[3] + dy <= py0 || mo.bbox[1] + dy >= py0 + mo.ys {
+                    continue;
+                }
+                let ctm = Matriz::traslacion(dx, dy).por(&t);
                 celda(&mut sub, mo, &ctm, &datos);
             }
         }
@@ -284,37 +297,122 @@ fn media(it: &Interprete, mo: &Mosaico) -> [f32; 4] {
     c
 }
 
-/// Textura periódica con muestreo bilineal (y vuelta al otro lado en los bordes).
+/// Textura periódica leída con muestras puntuales.
 pub struct PintorMosaico {
     tex: Arc<Textura>,
     inv: Matriz,
+    /// Muestras por lado de píxel.
+    muestras: usize,
+    /// Si el mosaico se repite cada número entero de píxeles en x y en y: ese periodo.
+    periodo: Option<(usize, usize)>,
+    /// Un periodo ya muestreado (píxeles del dispositivo), para copiarlo.
+    tesela: OnceLock<Vec<[f32; 4]>>,
+}
+
+impl PintorMosaico {
+    fn new(tex: Arc<Textura>, inv: Matriz, muestras: usize) -> Self {
+        let entero = |p: f64| {
+            let r = p.round();
+            ((p - r).abs() <= 1e-9 * p && (1.0..=1024.0).contains(&r)).then_some(r as usize)
+        };
+        let periodo = if inv.b == 0.0 && inv.c == 0.0 && inv.a != 0.0 && inv.d != 0.0 {
+            match (entero(tex.w as f64 / inv.a.abs()), entero(tex.h as f64 / inv.d.abs())) {
+                (Some(p), Some(q)) if p * q <= 1 << 16 => Some((p, q)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        PintorMosaico { tex, inv, muestras, periodo, tesela: OnceLock::new() }
+    }
+
+    /// `muestras`² lecturas por píxel (la más cercana) en la textura periódica.
+    fn muestrear(&self, y: i32, x0: i32, out: &mut [[f32; 4]]) {
+        let t = &self.tex;
+        let (w, h) = (t.w as f64, t.h as f64);
+        let (iw, ih) = (1.0 / w, 1.0 / h);
+        let m = &self.inv;
+        let n = self.muestras;
+        let k = 1.0 / (n * n) as f32;
+        let paso = 1.0 / n as f64;
+        // Parte entera hacia abajo sin llamar a la biblioteca (los valores caben de sobra).
+        #[inline(always)]
+        fn suelo(x: f64) -> f64 {
+            let t = x as i64 as f64;
+            if t > x {
+                t - 1.0
+            } else {
+                t
+            }
+        }
+        // A lo largo de la fila se avanza en coma fija (32.32 de píxel de textura): en miles
+        // de pasos el error no llega a la millonésima de píxel.
+        const F: f64 = 4294967296.0;
+        let (du, dv) = ((m.a * paso * F) as i64, (m.b * paso * F) as i64);
+        let (wf, hf) = ((t.w as i64) << 32, (t.h as i64) << 32);
+        // Con pasos de más de un periodo no vale dar la vuelta con una resta.
+        let largo = du.abs() >= wf || dv.abs() >= hf;
+        out.fill([0.0; 4]);
+        let xx = x0 as f64 + 0.5 * paso;
+        for sy in 0..n {
+            let yy = y as f64 + (sy as f64 + 0.5) * paso;
+            // La primera muestra de la fila se sitúa exacta; las demás, a pasos.
+            let u = m.a * xx + m.c * yy + m.e;
+            let v = m.b * xx + m.d * yy + m.f;
+            let mut u = (((u - w * suelo(u * iw)) * F) as i64).clamp(0, wf - 1);
+            let mut v = (((v - h * suelo(v * ih)) * F) as i64).clamp(0, hf - 1);
+            for o in out.iter_mut() {
+                for _ in 0..n {
+                    let p = t.px[(v >> 32) as usize * t.w + (u >> 32) as usize];
+                    o[0] += p[0];
+                    o[1] += p[1];
+                    o[2] += p[2];
+                    o[3] += p[3];
+                    u += du;
+                    v += dv;
+                    if largo {
+                        u = u.rem_euclid(wf);
+                        v = v.rem_euclid(hf);
+                    } else {
+                        if u >= wf {
+                            u -= wf;
+                        } else if u < 0 {
+                            u += wf;
+                        }
+                        if v >= hf {
+                            v -= hf;
+                        } else if v < 0 {
+                            v += hf;
+                        }
+                    }
+                }
+            }
+        }
+        for o in out.iter_mut() {
+            *o = [o[0] * k, o[1] * k, o[2] * k, o[3] * k];
+        }
+    }
 }
 
 impl Pintor for PintorMosaico {
-    /// SM×SM muestras puntuales por píxel (vecino más cercano) en la textura periódica.
     fn fila(&self, y: i32, x0: i32, out: &mut [[f32; 4]]) {
-        let t = &self.tex;
-        let (w, h) = (t.w as f64, t.h as f64);
-        let m = &self.inv;
-        let k = 1.0 / (SM * SM) as f32;
-        let paso = 1.0 / SM as f64;
-        for (i, o) in out.iter_mut().enumerate() {
-            let mut acc = [0.0f32; 4];
-            let px = (x0 as i64 + i as i64) as f64;
-            for sy in 0..SM {
-                let yy = y as f64 + (sy as f64 + 0.5) * paso;
-                for sx in 0..SM {
-                    let xx = px + (sx as f64 + 0.5) * paso;
-                    let u = (m.a * xx + m.c * yy + m.e).rem_euclid(w);
-                    let v = (m.b * xx + m.d * yy + m.f).rem_euclid(h);
-                    let p = t.px[(v as usize).min(t.h - 1) * t.w + (u as usize).min(t.w - 1)];
-                    acc[0] += p[0];
-                    acc[1] += p[1];
-                    acc[2] += p[2];
-                    acc[3] += p[3];
-                }
+        let Some((p, q)) = self.periodo else { return self.muestrear(y, x0, out) };
+        // El dibujo se repite cada p × q píxeles: se muestrea un periodo y se copia.
+        let tesela = self.tesela.get_or_init(|| {
+            let mut v = vec![[0.0f32; 4]; p * q];
+            for (ty, f) in v.chunks_mut(p).enumerate() {
+                self.muestrear(ty as i32, 0, f);
             }
-            *o = [acc[0] * k, acc[1] * k, acc[2] * k, acc[3] * k];
+            v
+        });
+        let fila = &tesela[(y as i64).rem_euclid(q as i64) as usize * p..][..p];
+        let mut x = (x0 as i64).rem_euclid(p as i64) as usize;
+        let mut hecho = 0;
+        while hecho < out.len() {
+            let n = (p - x).min(out.len() - hecho);
+            out[hecho..hecho + n].copy_from_slice(&fila[x..x + n]);
+            hecho += n;
+            x = 0;
         }
     }
 }

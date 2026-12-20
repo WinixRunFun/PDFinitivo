@@ -80,13 +80,12 @@ impl Motor {
             eprintln!("interpretar: {} órdenes en {:?}", lista.ordenes.len(), t.elapsed());
         }
         let t = std::time::Instant::now();
-        lienzo.pintar(&lista);
-        let px = lienzo.terminar();
+        let rgb = lienzo.pintar_y_terminar(&lista);
         if traza {
             eprintln!("componer: {:?}", t.elapsed());
         }
         lista::liberar(lista.ordenes, hilos);
-        Ok(Imagen { ancho: aw, alto: ah, rgb: composicion::a_rgb8(&px), pt: (w, h) })
+        Ok(Imagen { ancho: aw, alto: ah, rgb, pt: (w, h) })
     }
 }
 
@@ -102,7 +101,9 @@ pub mod color;
 pub mod composicion;
 pub mod contenido;
 pub mod funciones;
+pub mod ccitt;
 pub mod imagen;
+pub mod jpeg;
 pub mod lista;
 pub mod patron;
 pub mod sombreado;

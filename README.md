@@ -40,7 +40,7 @@ El error es la diferencia media por píxel, de 0 a 255, con la solución que cal
 
 ## Qué no hace
 
-- Imágenes JPEG, JPEG 2000, JBIG2 y CCITT: salen como un rectángulo gris.
+- Imágenes JPEG 2000, JBIG2 y JPEG progresivo: salen como un rectángulo gris.
 - PDF cifrados: no los abre.
 - Anotaciones y formularios: no los dibuja.
 - Mac: compila, pero todavía no lo hemos ejecutado en uno. En Windows y en Linux sí, también con procesador ARM.

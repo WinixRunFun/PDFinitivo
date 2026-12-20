@@ -221,6 +221,45 @@ impl Lienzo {
         r
     }
 
+    /// Pinta la última lista y entrega la página en RGB de 8 bits. Da lo mismo que `pintar`,
+    /// `terminar` y `a_rgb8`, pero cada hilo convierte su franja nada más pintarla y usa el
+    /// mismo búfer para la siguiente: la página entera en coma flotante no llega a existir.
+    pub fn pintar_y_terminar(mut self, lista: &Lista) -> Vec<u8> {
+        let (w, h, af) = (self.w, self.h, self.alto_franja);
+        let mut out = vec![0u8; w * h * 3];
+        let nf = self.franjas.len();
+        if nf == 0 {
+            return out;
+        }
+        let vacia = lista.ordenes.is_empty();
+        let (seleccion, repartos) = if vacia { (None, Vec::new()) } else { self.preparar(lista) };
+        let bases: Vec<std::sync::Mutex<Option<Vec<Px>>>> =
+            std::mem::take(&mut self.franjas).into_iter().map(std::sync::Mutex::new).collect();
+        let trozos: Vec<std::sync::Mutex<&mut [u8]>> = out.chunks_mut(w * af * 3).map(std::sync::Mutex::new).collect();
+        let yo = &self;
+        crate::hilos::para_cada(nf, self.hilos, |i| {
+            thread_local! {
+                static RESERVA: std::cell::RefCell<Vec<Px>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let hb = af.min(h - i * af);
+            let base = bases[i].lock().unwrap().take().unwrap_or_else(|| {
+                let mut v = RESERVA.with(|r| r.take());
+                v.clear();
+                v.resize(w * hb, yo.ini);
+                v
+            });
+            let px = if vacia {
+                base
+            } else {
+                yo.pintar_franja(i, Some(base), lista, &repartos, seleccion.as_ref().map(|s| s[i].as_slice())).unwrap()
+            };
+            a_rgb8_en(&px, &mut trozos[i].lock().unwrap());
+            RESERVA.with(|r| *r.borrow_mut() = px);
+        });
+        drop(trozos);
+        out
+    }
+
     pub fn terminar(self) -> Vec<Px> {
         let mut out = Vec::with_capacity(self.w * self.h);
         // Por valor: cada franja se libera en cuanto está copiada.
@@ -251,6 +290,121 @@ struct Capa {
 struct Recorte {
     m: Vec<f32>,
     caja: [i32; 4],
+    /// Por fila de la franja, en columnas: [nz0, nz1) fuera del cual la máscara es 0 y
+    /// [s0, s1) dentro del cual es 1. Solo en recortes que se han fundido por tramos.
+    filas: Option<Vec<[u32; 4]>>,
+    /// Columnas [x0, x1) que contienen el soporte de todas las filas (con `filas`).
+    sop: [u32; 2],
+    /// Píxeles de la franja con máscara no nula fuera de los tramos sólidos (con `filas`).
+    /// Se rehace cuando hace falta: `parciales_al_dia` dice si vale.
+    parciales: Vec<u32>,
+    parciales_al_dia: bool,
+    /// Recortes apilados encima que no quitan nada (cubren todo lo que este deja): se
+    /// cuentan en vez de copiar la máscara.
+    iguales: u32,
+}
+
+impl Recorte {
+    /// Rehace la lista de píxeles con máscara fuera de los tramos sólidos.
+    fn apuntar_parciales(&mut self, w: usize, y0: i32) {
+        if self.parciales_al_dia {
+            return;
+        }
+        let Some(filas) = &self.filas else { return };
+        self.parciales_al_dia = true;
+        self.parciales.clear();
+        for y in self.caja[1]..self.caja[3] {
+            let fy = (y - y0) as usize;
+            let f = filas[fy];
+            let (m, p) = (&self.m, &mut self.parciales);
+            let mut tramo = |a: u32, b: u32| {
+                for x in a..b {
+                    let i = fy * w + x as usize;
+                    if m[i] > 0.0 {
+                        p.push(i as u32);
+                    }
+                }
+            };
+            if f[3] > f[2] {
+                tramo(f[0], f[2]);
+                tramo(f[3], f[1]);
+            } else {
+                tramo(f[0], f[1]);
+            }
+        }
+    }
+}
+
+/// ¿La forma deja intacta la región `c` entre las columnas `sop`? Es así si ningún borde la
+/// pisa y queda toda dentro. Barato: una pasada por los segmentos, sin rasterizar.
+fn deja_intacto(forma: &crate::raster::Forma, sub: Option<&[u32]>, regla: Regla, c: [i32; 4], sop: [u32; 2]) -> bool {
+    let (ya, yb) = (c[1] as f32, c[3] as f32);
+    // Un píxel de margen: las celdas que toca un borde llegan hasta la columna siguiente.
+    let (bx0, bx1) = (sop[0] as f32 - 1.0, sop[1] as f32 + 1.0);
+    let ym = ya + ((c[3] - c[1]) / 2) as f32 + 0.5;
+    let mut vueltas = 0i32;
+    let mut uno = |s: &[f32; 4]| -> bool {
+        let (y0, y1) = if s[1] < s[3] { (s[1], s[3]) } else { (s[3], s[1]) };
+        if y1 <= ya || y0 >= yb {
+            return true;
+        }
+        let dxdy = (s[2] - s[0]) / (s[3] - s[1]);
+        let xa = s[0] + (y0.max(ya) - s[1]) * dxdy;
+        let xb = s[0] + (y1.min(yb) - s[1]) * dxdy;
+        let (lo, hi) = if xa < xb { (xa, xb) } else { (xb, xa) };
+        // Negado: un NaN cuenta como que toca.
+        if !(hi < bx0 || lo > bx1) {
+            return false;
+        }
+        if hi < bx0 && y0 <= ym && ym < y1 {
+            vueltas += if s[3] > s[1] { 1 } else { -1 };
+        }
+        true
+    };
+    let libre = match sub {
+        None => forma.segs.iter().all(&mut uno),
+        Some(idx) => idx.iter().all(|&i| uno(&forma.segs[i as usize])),
+    };
+    libre && crate::raster::cobertura_de(vueltas as f64, regla) >= 1.0
+}
+
+/// Formas con más segmentos que esto se funden en el recorte con la rejilla densa.
+const SEGS_FINO: usize = 2048;
+
+/// ¿La forma (rectángulos alineados con los ejes) cubre entera la caja `c`?
+fn cubre(forma: &crate::raster::Forma, c: [i32; 4], regla: Regla) -> bool {
+    if forma.segs.len() > 16 {
+        return false;
+    }
+    let (x0, y0, x1, y1) = (c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32);
+    let mut vueltas = 0i32;
+    for s in &forma.segs {
+        let (a, b) = (s[1].min(s[3]), s[1].max(s[3]));
+        if b <= y0 || a >= y1 {
+            continue;
+        }
+        // Un borde que acaba a media altura de la caja puede seguir por un tramo horizontal
+        // (que la forma no guarda) y cruzarla: no se asegura nada.
+        if a > y0 || b < y1 {
+            return false;
+        }
+        // Cruza toda la altura de la caja: o pasa entero por la derecha (no cuenta), o
+        // entero por la izquierda (cuenta una vuelta), o la corta.
+        let d = (s[2] - s[0]) / (s[3] - s[1]);
+        let (xa, xb) = (s[0] + (y0 - s[1]) * d, s[0] + (y1 - s[1]) * d);
+        if xa >= x1 && xb >= x1 {
+            continue;
+        }
+        if !(xa <= x0 && xb <= x0) {
+            return false;
+        }
+        vueltas += if s[3] > s[1] { 1 } else { -1 };
+    }
+    match regla {
+        Regla::NoNula => vueltas != 0,
+        Regla::ParImpar => vueltas % 2 != 0,
+        Regla::Estadistica => false,
+    }
 }
 
 /// Por cada orden, sus segmentos repartidos por franja, si la forma es grande.
@@ -268,6 +422,13 @@ struct Franja<'r> {
     libres: Vec<Vec<Px>>,
     recortes: Vec<Recorte>,
     acc: Acumulador,
+    celdas: crate::raster::Celdas,
+    tramos: Vec<[f32; 2]>,
+    /// Color opaco pintado sobre todo el recorte de arriba y aún sin escribir: la capa vale
+    /// lo guardado más máscara × color (y el color a secas en los tramos sólidos, donde lo
+    /// guardado no cuenta). Otra pintura igual lo sustituye sin tocar un píxel, y cuando el
+    /// recorte encoge, lo que pierde se queda con este color.
+    pendiente: Option<[f32; 3]>,
     cob: Vec<f32>,
     fila_src: Vec<Px>,
     factor: Vec<f32>,
@@ -443,6 +604,9 @@ impl<'r> Franja<'r> {
             libres: Vec::new(),
             recortes: Vec::new(),
             acc: Acumulador::default(),
+            celdas: Default::default(),
+            tramos: Vec::new(),
+            pendiente: None,
             cob: Vec::new(),
             fila_src: Vec::new(),
             factor: Vec::new(),
@@ -485,6 +649,7 @@ impl<'r> Franja<'r> {
             };
             match o {
                 Orden::Huellas(t) => {
+                    self.volcar();
                     debug_assert!(self.recortes.is_empty() && self.capas.len() == 1 && saltando == 0);
                     t.aplicar(self.w, self.y0 as usize, self.h, &mut self.capas[0].px);
                 }
@@ -492,7 +657,10 @@ impl<'r> Franja<'r> {
                     if saltando > 0 {
                         continue;
                     }
-                    self.pintar(forma, sub, *cob, fuente, comp);
+                    if !self.pintar_fino(forma, sub, *cob, fuente, comp) {
+                        self.volcar();
+                        self.pintar(forma, sub, *cob, fuente, comp);
+                    }
                 }
                 Orden::Recortar { forma, regla, funde } => {
                     if saltando > 0 {
@@ -511,7 +679,13 @@ impl<'r> Franja<'r> {
                         saltando -= 1;
                         continue;
                     }
-                    self.recortes.pop();
+                    self.volcar();
+                    match self.recortes.last_mut() {
+                        Some(r) if r.iguales > 0 => r.iguales -= 1,
+                        _ => {
+                            self.recortes.pop();
+                        }
+                    }
                 }
                 Orden::GrupoIni { caja, aislado, knockout: _ } => {
                     if saltando > 0 {
@@ -519,6 +693,7 @@ impl<'r> Franja<'r> {
                         saltando += 1;
                         continue;
                     }
+                    self.volcar();
                     // Un grupo solo se ve dentro de la caja de la capa que lo recibe.
                     let base = self.capas.last().unwrap();
                     let c = inter(inter(inter(caja_entera(*caja), self.caja_franja()), self.caja_recorte()), base.caja);
@@ -544,14 +719,271 @@ impl<'r> Franja<'r> {
                         saltando -= 1;
                         continue;
                     }
+                    self.volcar();
                     self.cerrar_grupo(comp);
                 }
             }
         }
+        self.volcar();
         while self.capas.len() > 1 {
             self.cerrar_grupo(&Comp::default());
         }
+        self.recortes.clear();
         self.capas.pop().unwrap().px
+    }
+
+    /// Escribe el color pendiente: la capa vuelve a valer lo que dicen sus píxeles.
+    fn volcar(&mut self) {
+        let Some(col) = self.pendiente.take() else { return };
+        let (Some(r), Some(capa)) = (self.recortes.last_mut(), self.capas.last_mut()) else { return };
+        r.apuntar_parciales(self.w, self.y0);
+        let Some(filas) = &r.filas else { return };
+        for &i in &r.parciales {
+            let (k, d) = (r.m[i as usize], &mut capa.px[i as usize]);
+            d[0] += col[0] * k;
+            d[1] += col[1] * k;
+            d[2] += col[2] * k;
+            d[3] += k;
+        }
+        let v = [col[0], col[1], col[2], 1.0];
+        for y in r.caja[1]..r.caja[3] {
+            let fy = (y - self.y0) as usize;
+            let f = filas[fy];
+            if f[3] > f[2] {
+                capa.px[fy * self.w + f[2] as usize..fy * self.w + f[3] as usize].fill(v);
+            }
+        }
+    }
+
+    /// Color opaco que cubre entero un recorte fundido por tramos: se deja pendiente en vez
+    /// de pintarlo. Devuelve false si no es el caso.
+    ///
+    /// No es solo más barato. Componer cada pintura con «sobre» supone que su cobertura no
+    /// tiene que ver con lo que ya hay en el píxel, y aquí es al revés: la pintura cae
+    /// justo en lo que queda del recorte, que es donde cayó la anterior. La nueva tapa a la
+    /// anterior entera, y la parte del píxel que el recorte fue dejando fuera conserva el
+    /// color que tenía cuando salió.
+    fn pintar_fino(&mut self, forma: &crate::raster::Forma, sub: Option<&[u32]>, cob: Cobertura, fuente: &Fuente, comp: &Comp) -> bool {
+        let Fuente::Color(col) = fuente else { return false };
+        let Cobertura::Area(regla) = cob else { return false };
+        if sub.is_some() || comp.modo != Modo::Normal || comp.alfa < 1.0 || comp.mascara.is_some() {
+            return false;
+        }
+        let Some(r) = self.recortes.last_mut() else { return false };
+        if r.filas.is_none() {
+            return false;
+        }
+        let c = r.caja;
+        let capa = self.capas.last_mut().unwrap();
+        if vacia(&c) || inter(c, capa.caja) != c || !cubre(forma, c, regla) {
+            return false;
+        }
+        if self.pendiente.is_none() {
+            // Lo que había debajo queda guardado con el peso que le deja la pintura.
+            r.apuntar_parciales(self.w, self.y0);
+            for &i in &r.parciales {
+                let (q, d) = (1.0 - r.m[i as usize], &mut capa.px[i as usize]);
+                d[0] *= q;
+                d[1] *= q;
+                d[2] *= q;
+                d[3] *= q;
+            }
+        }
+        self.pendiente = Some(*col);
+        true
+    }
+
+    /// Funde una forma en el recorte de arriba recorriendo solo sus bordes: donde la forma
+    /// cubre del todo la máscara no cambia, y donde no cubre nada solo hay que borrar lo
+    /// que quedaba del soporte de la fila.
+    fn recortar_fino(&mut self, forma: &crate::raster::Forma, sub: Option<&[u32]>, regla: Regla, c: [i32; 4]) {
+        let (w, y0) = (self.w, self.y0);
+        let (rw, rh) = ((c[2] - c[0]) as usize, (c[3] - c[1]) as usize);
+        let r = self.recortes.last_mut().unwrap();
+        let pc = r.caja;
+        if r.filas.is_none() {
+            let mut filas = vec![[0u32; 4]; self.h];
+            for y in pc[1]..pc[3] {
+                let fy = (y - y0) as usize;
+                let fila = &r.m[fy * w..(fy + 1) * w];
+                let (mut nz, mut sol, mut ini) = ([u32::MAX, 0], [0u32, 0], None);
+                for x in pc[0] as u32..pc[2] as u32 {
+                    let v = fila[x as usize];
+                    if v > 0.0 {
+                        nz = [nz[0].min(x), x + 1];
+                    }
+                    if v > 1.0 - 1e-5 {
+                        let i = *ini.get_or_insert(x);
+                        if x + 1 - i > sol[1] - sol[0] {
+                            sol = [i, x + 1];
+                        }
+                    } else {
+                        ini = None;
+                    }
+                }
+                if nz[0] < nz[1] {
+                    filas[fy] = [nz[0], nz[1], sol[0], sol[1]];
+                }
+            }
+            r.filas = Some(filas);
+            r.sop = [pc[0] as u32, pc[2] as u32];
+            r.parciales_al_dia = false;
+        }
+        // Lo normal en una cadena de recortes parecidos: el nuevo no muerde lo que queda.
+        if c == pc && (r.sop[0] >= r.sop[1] || deja_intacto(forma, sub, regla, c, r.sop)) {
+            return;
+        }
+        // Por fila, el soporte que queda (relativo a la caja): fuera de él los bordes de
+        // la forma no cambian nada y no hace falta calcular sus celdas.
+        {
+            let filas = r.filas.as_ref().unwrap();
+            self.tramos.clear();
+            for yy in 0..rh {
+                let f = filas[(c[1] - y0) as usize + yy];
+                let (a, b) = (f[0].max(c[0] as u32), f[1].min(c[2] as u32));
+                self.tramos.push(if a < b { [(a - c[0] as u32) as f32, (b - c[0] as u32) as f32] } else { [f32::INFINITY, 0.0] });
+            }
+        }
+        self.celdas.preparar(c[0], c[1], rw, rh);
+        self.celdas.forma_parcial(forma, sub, &self.tramos);
+        let pend = self.pendiente.map(|c| [c[0], c[1], c[2], 1.0]);
+        let px = &mut self.capas.last_mut().unwrap().px;
+        let filas = r.filas.as_mut().unwrap();
+        // Baja la máscara de [x0, x1) a `v` como mucho. Lo que pierde cada píxel se queda
+        // con el color pendiente; los del tramo sólido `sol` se arreglan después, de una vez.
+        fn bajar(m: &mut [f32], px: &mut [Px], x0: u32, x1: u32, v: f32, pend: Option<Px>, sol: [u32; 2]) {
+            for x in x0..x1 {
+                let i = x as usize;
+                let antes = m[i];
+                let ahora = antes.min(v);
+                if ahora < antes {
+                    m[i] = ahora;
+                    if let (Some(c), false) = (pend, x >= sol[0] && x < sol[1]) {
+                        let (d, k) = (&mut px[i], antes - ahora);
+                        d[0] += c[0] * k;
+                        d[1] += c[1] * k;
+                        d[2] += c[2] * k;
+                        d[3] += k;
+                    }
+                }
+            }
+        }
+        // Un píxel que sale del tramo sólido: de él se ve el color pendiente, y la parte
+        // que sigue dentro de la máscara lo sigue teniendo pendiente.
+        fn salir(m: &[f32], px: &mut [Px], x0: u32, x1: u32, c: Px) {
+            for i in x0 as usize..x1 as usize {
+                let k = 1.0 - m[i];
+                px[i] = [c[0] * k, c[1] * k, c[2] * k, k];
+            }
+        }
+        // Filas que se quedan fuera de la caja nueva: ya no se leen.
+        for y in (pc[1]..pc[3]).filter(|&y| y < c[1] || y >= c[3]) {
+            let fy = (y - y0) as usize;
+            let f = std::mem::take(&mut filas[fy]);
+            let (m, fila_px) = (&mut r.m[fy * w..(fy + 1) * w], &mut px[fy * w..(fy + 1) * w]);
+            bajar(m, fila_px, f[0], f[1], 0.0, pend, [f[2], f[3]]);
+            if let Some(v) = pend {
+                salir(m, fila_px, f[2], f[3], v);
+            }
+        }
+        let (c0, c2) = (c[0] as u32, c[2] as u32);
+        let mut sop = [u32::MAX, 0u32];
+        for yy in 0..rh {
+            let fy = (c[1] - y0) as usize + yy;
+            let base = fy * w;
+            let f = filas[fy];
+            let fsol = [f[2], f[3]];
+            let (a, b) = (f[0].max(c0), f[1].min(c2));
+            let izq = self.celdas.izquierda(yy) as f64;
+            if a < b && a == f[0] && b == f[1] && !self.celdas.tocada(yy) && crate::raster::cobertura_de(izq, regla) >= 1.0 {
+                // Ningún borde pisa lo que queda de la fila y cae toda dentro: no cambia.
+                sop = [sop[0].min(f[0]), sop[1].max(f[1])];
+                continue;
+            }
+            let (m, fila_px) = (&mut r.m[base..base + w], &mut px[base..base + w]);
+            // Soporte nuevo, tramo sólido nuevo (el mayor trozo a 1 dentro del anterior) y
+            // racha de unos en curso.
+            let (mut nz, mut sol, mut racha) = ([u32::MAX, 0u32], [0u32, 0u32], [0u32, 0u32]);
+            if a < b {
+                // Lo que cae fuera de la caja nueva por los lados.
+                bajar(m, fila_px, f[0], a, 0.0, pend, fsol);
+                bajar(m, fila_px, b, f[1], 0.0, pend, fsol);
+                let fila = self.celdas.fila(yy);
+                let cerrar = |racha: [u32; 2], sol: &mut [u32; 2]| {
+                    let t = [racha[0].max(f[2]), racha[1].min(f[3])];
+                    if t[1] > t[0] && t[1] - t[0] > sol[1] - sol[0] {
+                        *sol = t;
+                    }
+                };
+                let mut pieza = |pa: u32, pb: u32, v: f32, nz: &mut [u32; 2], sol: &mut [u32; 2], racha: &mut [u32; 2]| {
+                    let (qa, qb) = (pa.max(a), pb.min(b));
+                    if qa >= qb {
+                        return;
+                    }
+                    if v >= 1.0 {
+                        *nz = [nz[0].min(qa), qb];
+                        if racha[1] == qa && racha[1] > racha[0] {
+                            racha[1] = qb;
+                        } else {
+                            cerrar(*racha, sol);
+                            *racha = [qa, qb];
+                        }
+                        return;
+                    }
+                    bajar(m, fila_px, qa, qb, v, pend, fsol);
+                    if v > 0.0 {
+                        *nz = [nz[0].min(qa), qb];
+                    }
+                };
+                let (mut s, mut x, mut j) = (izq, c0, 0);
+                while j < fila.len() && x < b {
+                    let clave = fila[j].0;
+                    let mut suma = 0.0f64;
+                    while j < fila.len() && fila[j].0 == clave {
+                        suma += fila[j].1 as f64;
+                        j += 1;
+                    }
+                    let cx = c0 + clave;
+                    pieza(x, cx, crate::raster::cobertura_de(s, regla), &mut nz, &mut sol, &mut racha);
+                    s += suma;
+                    pieza(cx, cx + 1, crate::raster::cobertura_de(s, regla), &mut nz, &mut sol, &mut racha);
+                    x = cx + 1;
+                }
+                if x < b {
+                    // Sin más bordes en el soporte: el resto de la fila vale lo acumulado.
+                    while j < fila.len() {
+                        s += fila[j].1 as f64;
+                        j += 1;
+                    }
+                    pieza(x, c2, crate::raster::cobertura_de(s, regla), &mut nz, &mut sol, &mut racha);
+                }
+                cerrar(racha, &mut sol);
+                // Los extremos que se han quedado a cero salen del soporte.
+                while nz[0] < nz[1] && m[nz[0] as usize] <= 0.0 {
+                    nz[0] += 1;
+                }
+                while nz[0] < nz[1] && m[nz[1] as usize - 1] <= 0.0 {
+                    nz[1] -= 1;
+                }
+            } else {
+                bajar(m, fila_px, f[0], f[1], 0.0, pend, fsol);
+            }
+            if let (Some(v), true) = (pend, f[3] > f[2]) {
+                if sol[1] > sol[0] {
+                    salir(m, fila_px, f[2], sol[0], v);
+                    salir(m, fila_px, sol[1], f[3], v);
+                } else {
+                    salir(m, fila_px, f[2], f[3], v);
+                }
+            }
+            filas[fy] = if nz[0] < nz[1] { [nz[0], nz[1], sol[0], sol[1]] } else { [0; 4] };
+            if nz[0] < nz[1] {
+                sop = [sop[0].min(nz[0]), sop[1].max(nz[1])];
+            }
+        }
+        r.sop = sop;
+        r.caja = c;
+        r.parciales_al_dia = false;
     }
 
     fn cerrar_grupo(&mut self, comp: &Comp) {
@@ -626,6 +1058,9 @@ impl<'r> Franja<'r> {
     }
 
     /// Interseca el recorte. Devuelve false si queda vacío en esta franja.
+    /// La cobertura de la intersección es el mínimo de las dos, no su producto: los recortes
+    /// encadenados suelen compartir borde o ir casi paralelos, y el producto oscurece ese
+    /// borde un poco más con cada uno (con el mínimo, recortar dos veces por lo mismo no cambia nada).
     /// Con `funde`, estrecha el recorte de arriba en vez de apilar otro: fuera de su caja la
     /// máscara no se lee nunca, así que basta multiplicar dentro de la caja nueva.
     fn recortar(&mut self, forma: &crate::raster::Forma, sub: Option<&[u32]>, regla: Regla, funde: bool) -> bool {
@@ -633,9 +1068,35 @@ impl<'r> Franja<'r> {
         let c = inter(caja_entera(forma.caja), previa);
         let (w, h) = (self.w, self.h);
         let funde = funde && !self.recortes.is_empty();
+        if sub.is_none() && !vacia(&previa) && cubre(forma, previa, regla) {
+            // No quita nada de lo que queda a la vista: el recorte de arriba sirve tal cual.
+            if let Some(r) = self.recortes.last_mut() {
+                if !funde {
+                    r.iguales += 1;
+                }
+                return true;
+            }
+        }
+        if funde && self.recortes.last().unwrap().iguales > 0 {
+            // Se va a fundir con uno que comparte máscara con los de debajo: copia propia.
+            self.volcar();
+            let r = self.recortes.last_mut().unwrap();
+            r.iguales -= 1;
+            let copia = Recorte { m: r.m.clone(), caja: r.caja, filas: None, sop: [0, 0], parciales: Vec::new(), parciales_al_dia: false, iguales: 0 };
+            self.recortes.push(copia);
+        }
+        let nsegs = sub.map_or(forma.segs.len(), |s| s.len());
+        if funde && regla != Regla::Estadistica && nsegs <= SEGS_FINO && !vacia(&c) && !forma.segs.is_empty() {
+            self.recortar_fino(forma, sub, regla, c);
+            return true;
+        }
+        self.volcar();
+        if funde {
+            self.recortes.last_mut().unwrap().filas = None;
+        }
         if vacia(&c) || forma.segs.is_empty() {
             // Recorte vacío: se apila igualmente para que FinRecorte cuadre.
-            let vacio = Recorte { m: Vec::new(), caja: [0, 0, 0, 0] };
+            let vacio = Recorte { m: Vec::new(), caja: [0, 0, 0, 0], filas: None, sop: [0, 0], parciales: Vec::new(), parciales_al_dia: false, iguales: 0 };
             if funde {
                 *self.recortes.last_mut().unwrap() = vacio;
             } else {
@@ -652,7 +1113,7 @@ impl<'r> Franja<'r> {
             for yy in 0..rh {
                 let base = ((c[1] - self.y0) as usize + yy) * w + c[0] as usize;
                 for (v, k) in r.m[base..base + rw].iter_mut().zip(&self.cob[yy * rw..][..rw]) {
-                    *v *= k;
+                    *v = v.min(*k);
                 }
             }
             r.caja = c;
@@ -667,12 +1128,12 @@ impl<'r> Franja<'r> {
                 let x = c[0] as usize + xx;
                 let mut v = self.cob[yy * rw + xx];
                 if let Some(p) = previo {
-                    v *= p.m[fy * w + x];
+                    v = v.min(p.m[fy * w + x]);
                 }
                 m[fy * w + x] = v;
             }
         }
-        self.recortes.push(Recorte { m, caja: c });
+        self.recortes.push(Recorte { m, caja: c, filas: None, sop: [0, 0], parciales: Vec::new(), parciales_al_dia: false, iguales: 0 });
         true
     }
 
@@ -840,15 +1301,20 @@ impl<'r> Franja<'r> {
 
 /// RGBA premultiplicado → RGB de 8 bits sobre blanco.
 pub fn a_rgb8(px: &[Px]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(px.len() * 3);
-    for p in px {
+    let mut v = vec![0u8; px.len() * 3];
+    a_rgb8_en(px, &mut v);
+    v
+}
+
+/// Premultiplicado sobre blanco → RGB de 8 bits, en `out` (3 bytes por píxel).
+fn a_rgb8_en(px: &[Px], out: &mut [u8]) {
+    for (p, o) in px.iter().zip(out.chunks_exact_mut(3)) {
         let k = 1.0 - p[3].clamp(0.0, 1.0);
         for c in 0..3 {
             let x = (p[c] + k).clamp(0.0, 1.0);
-            v.push((x * 255.0 + 0.5) as u8);
+            o[c] = (x * 255.0 + 0.5) as u8;
         }
     }
-    v
 }
 
 #[cfg(test)]

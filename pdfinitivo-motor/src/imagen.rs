@@ -118,7 +118,7 @@ fn ventana(it: &Interprete, p: &Params, ctm: &Matriz) -> Option<Ventana> {
 }
 
 fn dibujar(it: &mut Interprete, s: &Arc<Stream>) {
-    if it.recorte_vacio() {
+    if it.oculto > 0 || it.recorte_vacio() {
         return;
     }
     let d = s.dic.clone();
@@ -199,8 +199,36 @@ fn decodificar_reducida(it: &Interprete, s: &Arc<Stream>, p: &Params, v: &Ventan
         return Some(reducir_flujo(crudo, p, v, fila, it.hilos, Some(&|b| it.doc.datos.soltar(b))));
     }
     let dec = it.doc.decodificar(s);
-    if dec.pendiente.is_some() {
-        // Filtros de imagen sin decodificador propio (DCT, JPX, JBIG2, CCITT): gris medio.
+    if let Some((filtro, parms)) = &dec.pendiente {
+        let parm = |k: &[u8]| parms.as_ref().map(|d| it.doc.get(d, k)).unwrap_or(Objeto::Nulo);
+        match filtro {
+            crate::filtros::FiltroImagen::Dct if p.bpc == 8 => {
+                if let Some(j) = crate::jpeg::decodificar(&dec.datos, parm(b"ColorTransform").entero()) {
+                    if j.n == n && j.w >= p.w {
+                        return Some(reducir_bytes(&j.datos, p, v, j.w * n));
+                    }
+                }
+            }
+            crate::filtros::FiltroImagen::Ccitt if p.bpc == 1 && n == 1 => {
+                let columnas = parm(b"Columns").entero().unwrap_or(1728).clamp(1, 1 << 24) as usize;
+                let par = crate::ccitt::Parametros {
+                    k: parm(b"K").entero().unwrap_or(0),
+                    columnas,
+                    filas: p.h,
+                    negro_es_1: parm(b"BlackIs1").bool().unwrap_or(false),
+                    alinear_byte: parm(b"EncodedByteAlign").bool().unwrap_or(false),
+                };
+                if columnas >= p.w {
+                    let mut datos = crate::ccitt::decodificar(&dec.datos, &par);
+                    // Las filas que falten, en blanco.
+                    let ancho = columnas.div_ceil(8);
+                    datos.resize(ancho * p.h, if par.negro_es_1 { 0x00 } else { 0xFF });
+                    return Some(reducir_bytes(&datos, p, v, ancho));
+                }
+            }
+            _ => {}
+        }
+        // Filtros de imagen sin decodificador propio (JPX, JBIG2, JPEG progresivo): gris medio.
         let mut r = Reducida { n, v: vec![0.0; v.tw * v.th * n] };
         let medio: Vec<f64> = (0..n).map(|k| (p.decode[2 * k] + p.decode[2 * k + 1]) * 0.5).collect();
         for t in r.v.chunks_mut(n) {

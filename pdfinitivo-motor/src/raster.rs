@@ -130,6 +130,13 @@ impl Aplanador {
         let mut px = x0;
         let mut py = y0;
         let inv = 1.0 / n as f64;
+        // Con los vértices sobre la curva, la poligonal queda siempre por dentro del arco y
+        // le quita área. Cada cuerda se separa de la curva |B''|·Δt²/8 en su centro, dos
+        // tercios de eso de media: los vértices interiores se desplazan esa media hacia
+        // fuera (repartida entre los n−1 que hay) y el área de la poligonal es la del arco.
+        let k = if n >= 2 { inv * inv / 12.0 * n as f64 / (n - 1) as f64 } else { 0.0 };
+        let (ax, ay) = (6.0 * (x0 - 2.0 * x1 + x2), 6.0 * (y0 - 2.0 * y1 + y2));
+        let (bx, by) = (6.0 * (x1 - 2.0 * x2 + x3), 6.0 * (y1 - 2.0 * y2 + y3));
         for i in 1..=n {
             let t = i as f64 * inv;
             let mt = 1.0 - t;
@@ -137,8 +144,12 @@ impl Aplanador {
             let b = 3.0 * mt * mt * t;
             let c = 3.0 * mt * t * t;
             let d = t * t * t;
-            let qx = a * x0 + b * x1 + c * x2 + d * x3;
-            let qy = a * y0 + b * y1 + c * y2 + d * y3;
+            let mut qx = a * x0 + b * x1 + c * x2 + d * x3;
+            let mut qy = a * y0 + b * y1 + c * y2 + d * y3;
+            if i < n {
+                qx -= k * (mt * ax + t * bx);
+                qy -= k * (mt * ay + t * by);
+            }
             self.segmento(px, py, qx, qy);
             px = qx;
             py = qy;
@@ -292,6 +303,254 @@ impl Aplanador {
     }
 }
 
+/// Segmento en coordenadas locales de una región de `w` × `h`: lo recorta en y, pega a los
+/// bordes lo que sale en x y entrega cada trozo (x0, y0, x1, y1, sentido, dx/dy) a `dentro`.
+#[inline(always)]
+fn recortar_local(w: f32, h: f32, mut x0: f32, mut y0: f32, mut x1: f32, mut y1: f32, mut dentro: impl FnMut(f32, f32, f32, f32, f32, f32)) {
+    if y0 == y1 {
+        return;
+    }
+    let dir;
+    if y0 < y1 {
+        dir = 1.0f32;
+    } else {
+        dir = -1.0;
+        std::mem::swap(&mut x0, &mut x1);
+        std::mem::swap(&mut y0, &mut y1);
+    }
+    if y1 <= 0.0 || y0 >= h {
+        return;
+    }
+    let dxdy = (x1 - x0) / (y1 - y0);
+    if y0 < 0.0 {
+        x0 -= y0 * dxdy;
+        y0 = 0.0;
+    }
+    if y1 > h {
+        x1 = x0 + (h - y0) * dxdy;
+        y1 = h;
+    }
+    // En x: la parte a la izquierda de 0 se pega a 0; la de la derecha de w se pega a w
+    // (no aporta a ninguna celda visible pero mantiene la suma de la fila en cero).
+    let xmin = x0.min(x1);
+    let xmax = x0.max(x1);
+    if xmin >= 0.0 && xmax <= w {
+        dentro(x0, y0, x1, y1, dir, dxdy);
+        return;
+    }
+    // Partir por x = 0 y x = w.
+    let mut cortes = [y0, y0, y0, y1];
+    let mut n = 1;
+    if dxdy != 0.0 {
+        for xb in [0.0f32, w] {
+            let t = (xb - x0) / dxdy + y0;
+            if t > y0 && t < y1 {
+                cortes[n] = t;
+                n += 1;
+            }
+        }
+    }
+    cortes[n] = y1;
+    let c = &mut cortes[..n + 1];
+    c.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    for k in 0..n {
+        let (ya, yb) = (c[k], c[k + 1]);
+        if yb <= ya {
+            continue;
+        }
+        let xa = (x0 + (ya - y0) * dxdy).clamp(0.0, w);
+        let xb = (x0 + (yb - y0) * dxdy).clamp(0.0, w);
+        let dd = if yb > ya { (xb - xa) / (yb - ya) } else { 0.0 };
+        dentro(xa, ya, xb, yb, dir, dd);
+    }
+}
+
+/// Cobertura dispersa: las mismas áreas que el [`Acumulador`], pero solo en las celdas que
+/// pisa algún borde. Entre dos celdas tocadas la cobertura es constante, así que una forma
+/// se recorre en proporción a su perímetro y no a su área.
+#[derive(Default)]
+pub struct Celdas {
+    /// (columna, área firmada, celda anterior de la misma fila).
+    v: Vec<(u32, f32, u32)>,
+    /// Última celda de cada fila (u32::MAX si no tiene).
+    cab: Vec<u32>,
+    /// Por fila: área de los bordes que pasan enteros a la izquierda del tramo que interesa.
+    izq: Vec<f32>,
+    orden: Vec<(u32, f32)>,
+    pub w: usize,
+    pub h: usize,
+    pub x0: i32,
+    pub y0: i32,
+}
+
+impl Celdas {
+    pub fn preparar(&mut self, x0: i32, y0: i32, w: usize, h: usize) {
+        self.x0 = x0;
+        self.y0 = y0;
+        self.w = w;
+        self.h = h;
+        self.v.clear();
+        self.cab.clear();
+        self.cab.resize(h, u32::MAX);
+        self.izq.clear();
+        self.izq.resize(h, 0.0);
+    }
+
+    /// Área acumulada a la izquierda de las celdas de la fila `y`.
+    pub fn izquierda(&self, y: usize) -> f32 {
+        self.izq[y]
+    }
+
+    /// ¿Algún borde pisa el tramo que interesa de la fila `y`?
+    pub fn tocada(&self, y: usize) -> bool {
+        self.cab[y] != u32::MAX
+    }
+
+    /// Celdas de la fila `y`, de izquierda a derecha (una columna puede repetirse).
+    pub fn fila(&mut self, y: usize) -> &[(u32, f32)] {
+        let o = &mut self.orden;
+        o.clear();
+        let mut i = self.cab[y];
+        while i != u32::MAX {
+            let c = self.v[i as usize];
+            o.push((c.0, c.1));
+            i = c.2;
+        }
+        // Salen al revés de como entraron, y cada borde entra de izquierda a derecha o al
+        // revés: casi ordenadas. Pocas, por inserción.
+        o.reverse();
+        if o.len() <= 32 {
+            for k in 1..o.len() {
+                let c = o[k];
+                let mut j = k;
+                while j > 0 && o[j - 1].0 > c.0 {
+                    o[j] = o[j - 1];
+                    j -= 1;
+                }
+                o[j] = c;
+            }
+        } else {
+            o.sort_unstable_by_key(|c| c.0);
+        }
+        o
+    }
+
+    /// Añade los segmentos de `f` que tocan la región (solo los indicados, si los hay).
+    /// `tramos` da, por fila, las columnas [a, b) que interesan: un borde que pasa entero a
+    /// su izquierda solo suma en [`Celdas::izquierda`], y uno que pasa a su derecha no cuenta.
+    pub fn forma_parcial(&mut self, f: &Forma, sub: Option<&[u32]>, tramos: &[[f32; 2]]) {
+        let (fx, fy) = (self.x0 as f32, self.y0 as f32);
+        let (w, h) = (self.w as f32, self.h as f32);
+        let mut uno = |s: &[f32; 4]| {
+            let (ymin, ymax) = if s[1] < s[3] { (s[1], s[3]) } else { (s[3], s[1]) };
+            if ymax <= fy || ymin >= fy + h {
+                return;
+            }
+            let (x0, x1) = (s[0] - fx, s[2] - fx);
+            if x0 >= w && x1 >= w {
+                return;
+            }
+            let (v, cab, izq) = (&mut self.v, &mut self.cab, &mut self.izq);
+            recortar_local(w, h, x0, s[1] - fy, x1, s[3] - fy, |a, b, c, d, e, g| Self::linea_dentro(v, cab, izq, tramos, w, a, b, c, d, e, g));
+        };
+        match sub {
+            None => f.segs.iter().for_each(&mut uno),
+            Some(idx) => idx.iter().for_each(|&i| uno(&f.segs[i as usize])),
+        }
+    }
+
+    /// Como `Acumulador::linea_dentro`, con las áreas a la lista en vez de a la rejilla.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn linea_dentro(v: &mut Vec<(u32, f32, u32)>, cab: &mut [u32], izq: &mut [f32], tramos: &[[f32; 2]], wf: f32, x0: f32, y0: f32, x1: f32, y1: f32, dir: f32, dxdy: f32) {
+        let mut x = x0.clamp(0.0, wf);
+        let ystart = y0 as usize;
+        let yend = (y1.ceil() as usize).min(cab.len());
+        let (fx0, fy0, fd) = (x0 as f64, y0 as f64, dxdy as f64);
+        for y in ystart..yend {
+            let mut ult = cab[y];
+            let mut poner = |col: u32, a: f32| {
+                v.push((col, a, ult));
+                ult = v.len() as u32 - 1;
+            };
+            let ybaja = ((y + 1) as f32).min(y1);
+            let dy = ybaja - (y as f32).max(y0);
+            if dy <= 0.0 {
+                continue;
+            }
+            let xnext = if ybaja >= y1 { x1 } else { (fx0 + (ybaja as f64 - fy0) * fd) as f32 }.clamp(0.0, wf);
+            let d = dy * dir;
+            let (xa, xb) = if x < xnext { (x, xnext) } else { (xnext, x) };
+            // Las celdas que toca llegan hasta la columna ceil(xb).
+            let t = tramos[y];
+            if xb <= t[0] - 1.0 {
+                izq[y] += d;
+                x = xnext;
+                continue;
+            }
+            if xa >= t[1] {
+                x = xnext;
+                continue;
+            }
+            let xaf = xa.floor();
+            let xai = xaf as u32;
+            let xbc = xb.ceil();
+            let xbi = xbc as u32;
+            if xbi <= xai + 1 {
+                let xmf = 0.5 * (x + xnext) - xaf;
+                poner(xai, d - d * xmf);
+                poner(xai + 1, d * xmf);
+            } else {
+                let s = 1.0 / (xb - xa);
+                let xaf_ = xa - xaf;
+                let a0 = 0.5 * s * (1.0 - xaf_) * (1.0 - xaf_);
+                let xbf = xb - xbc + 1.0;
+                let am = 0.5 * s * xbf * xbf;
+                poner(xai, d * a0);
+                if xbi == xai + 2 {
+                    poner(xai + 1, d * (1.0 - a0 - am));
+                } else {
+                    let a1 = s * (1.5 - xaf_);
+                    poner(xai + 1, d * (a1 - a0));
+                    let ds = d * s;
+                    for c in xai + 2..xbi - 1 {
+                        poner(c, ds);
+                    }
+                    let a2 = a1 + (xbi - xai - 3) as f32 * s;
+                    poner(xbi - 1, d * (1.0 - a2 - am));
+                }
+                poner(xbi, d * am);
+            }
+            cab[y] = ult;
+            x = xnext;
+        }
+    }
+}
+
+/// Cobertura [0, 1] a partir del área acumulada, con los enteros limpios: a un pelo de 0 o
+/// de 1 es el interior o el exterior de la forma, no un borde.
+#[inline]
+pub fn cobertura_de(s: f64, regla: Regla) -> f32 {
+    let mut c = s.abs();
+    match regla {
+        Regla::NoNula => c = c.min(1.0),
+        Regla::ParImpar => {
+            c %= 2.0;
+            if c > 1.0 {
+                c = 2.0 - c;
+            }
+        }
+        Regla::Estadistica => c = 1.0 - (-c).exp(),
+    }
+    if c > 1.0 - 1e-5 {
+        1.0
+    } else if c < 1e-5 {
+        0.0
+    } else {
+        c as f32
+    }
+}
+
 /// Búfer de acumulación reutilizable.
 #[derive(Default)]
 pub struct Acumulador {
@@ -358,65 +617,8 @@ impl Acumulador {
 
     /// Segmento en coordenadas locales de la región; recorta en y, pega a la izquierda en x.
     #[inline]
-    pub fn linea_local(&mut self, mut x0: f32, mut y0: f32, mut x1: f32, mut y1: f32) {
-        if y0 == y1 {
-            return;
-        }
-        let w = self.w as f32;
-        let h = self.h as f32;
-        let dir;
-        if y0 < y1 {
-            dir = 1.0f32;
-        } else {
-            dir = -1.0;
-            std::mem::swap(&mut x0, &mut x1);
-            std::mem::swap(&mut y0, &mut y1);
-        }
-        if y1 <= 0.0 || y0 >= h {
-            return;
-        }
-        let dxdy = (x1 - x0) / (y1 - y0);
-        if y0 < 0.0 {
-            x0 -= y0 * dxdy;
-            y0 = 0.0;
-        }
-        if y1 > h {
-            x1 = x0 + (h - y0) * dxdy;
-            y1 = h;
-        }
-        // En x: la parte a la izquierda de 0 se pega a 0; la de la derecha de w se pega a w
-        // (no aporta a ninguna celda visible pero mantiene la suma de la fila en cero).
-        let xmin = x0.min(x1);
-        let xmax = x0.max(x1);
-        if xmin >= 0.0 && xmax <= w {
-            self.linea_dentro(x0, y0, x1, y1, dir, dxdy);
-            return;
-        }
-        // Partir por x = 0 y x = w.
-        let mut cortes = [y0, y0, y0, y1];
-        let mut n = 1;
-        if dxdy != 0.0 {
-            for xb in [0.0f32, w] {
-                let t = (xb - x0) / dxdy + y0;
-                if t > y0 && t < y1 {
-                    cortes[n] = t;
-                    n += 1;
-                }
-            }
-        }
-        cortes[n] = y1;
-        let c = &mut cortes[..n + 1];
-        c.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        for k in 0..n {
-            let (ya, yb) = (c[k], c[k + 1]);
-            if yb <= ya {
-                continue;
-            }
-            let xa = (x0 + (ya - y0) * dxdy).clamp(0.0, w);
-            let xb = (x0 + (yb - y0) * dxdy).clamp(0.0, w);
-            let dd = if yb > ya { (xb - xa) / (yb - ya) } else { 0.0 };
-            self.linea_dentro(xa, ya, xb, yb, dir, dd);
-        }
+    pub fn linea_local(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        recortar_local(self.w as f32, self.h as f32, x0, y0, x1, y1, |a, b, c, d, e, f| self.linea_dentro(a, b, c, d, e, f));
     }
 
     /// Núcleo: y0 < y1, x en [0, w], y en [0, h].

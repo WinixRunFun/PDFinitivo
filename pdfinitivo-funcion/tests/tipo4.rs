@@ -634,3 +634,56 @@ fn ciclos_con_contador_condicional() {
     fb.evaluar_lote(&xs, &mut b, 300);
     assert_eq!(a, b);
 }
+
+/// Enteros pequeños: el compilador los lleva en `f32` y tiene que dar lo mismo que el intérprete.
+#[test]
+fn enteros_en_carril_estrecho() {
+    let mut r = Azar(0xFE15_7E1);
+    let mut estrechos = 0;
+    for p in [1, 2, 3, 4, 5, 7, 8, 9, 97, 255, 256, 4093, 65521, 1 << 20, 8388593, 16777216, 16777217, 1 << 30] {
+        for rondas in [1usize, 3, 40] {
+            // Red de Feistel sobre las coordenadas truncadas, escrita de varias formas.
+            let mut c = String::from("{ cvi exch cvi exch\n");
+            for _ in 0..rondas {
+                let k = r.rango(0, 5000);
+                c += match r.rango(0, 3) {
+                    0 => format!("dup dup mul {k} add 3 -1 roll add {p} mod\n"),
+                    1 => format!("1 copy 0 index {k} exch 3 1 roll mul add 3 2 roll exch add {p} mod\n"),
+                    2 => format!("dup neg abs dup mul 3 -1 roll {k} neg sub add {p} mod\n"),
+                    _ => format!("dup dup {k} lt {{ dup mul }} {{ 2 mul {k} sub }} ifelse 3 -1 roll add {p} mod\n"),
+                }
+                .as_str();
+            }
+            c += "2 copy lt { exch } if 4092 div exch 7 mod }";
+            let d = DefFuncion::PostScript {
+                // Con negativos el resto no entra en el carril estrecho; sin ellos, sí.
+                dominio: if rondas == 3 { vec![-5.0, 1000.0, 0.0, 4095.5] } else { vec![0.0, 1000.0, 0.0, 4095.5] },
+                rango: vec![-ANCHO, ANCHO, -ANCHO, ANCHO],
+                codigo: c.clone().into_bytes(),
+            };
+            let fs = motores(&d);
+            estrechos += fs[0].diagnostico().contains("estrechas") as usize;
+            let n = 3000;
+            let xs: Vec<f64> = (0..n * 2)
+                .map(|i| match i % 7 {
+                    0 => r.rango(-5, 1000) as f64,
+                    1 => r.rango(0, 4095) as f64,
+                    2 => -0.3,
+                    _ => r.real() * 1200.0 - 100.0,
+                })
+                .collect();
+            let mut ys: Vec<Vec<f64>> = Vec::new();
+            for f in &fs {
+                let mut y = vec![0.0; n * 2];
+                f.evaluar_lote(&xs, &mut y, n);
+                ys.push(y);
+            }
+            for k in 1..3 {
+                for q in 0..n * 2 {
+                    assert!(ys[0][q].to_bits() == ys[k][q].to_bits(), "p={p}, motor {k}, punto {}: {} vs {}\n{c}\nentrada {:?}", q / 2, ys[0][q], ys[k][q], &xs[(q / 2) * 2..(q / 2) * 2 + 2]);
+                }
+            }
+        }
+    }
+    assert!(estrechos >= 12, "solo {estrechos} programas usaron el carril estrecho");
+}

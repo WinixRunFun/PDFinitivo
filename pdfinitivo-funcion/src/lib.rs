@@ -205,12 +205,16 @@ impl Funcion {
         match &*self.interno {
             Interno::PostScript(p) => match &p.motor {
                 ps::Motor::Compilado(prog, e) => format!(
-                    "compilado: {} bloques, bucles (periodo, reps) {:?}, planes (mientras, contadores, núcleo) {:?}, {} nodos, {} instrucciones",
+                    "compilado: {} bloques, bucles (periodo, reps) {:?}, planes (mientras, contadores, núcleo) {:?}, {} nodos, {} instrucciones{}",
                     e.bloques,
                     e.bucles,
                     e.planes,
                     e.nodos,
-                    prog.instrs.len()
+                    prog.instrs.len(),
+                    match prog.instrs.iter().filter(|i| matches!(i, ps::maquina::Instr::ModKE { .. })).count() {
+                        0 => String::new(),
+                        n => format!(", {n} de resto estrechas"),
+                    }
                 ) + &prog.bucles.iter().map(|b| format!("\n  cuerpo: {:?}", b.cuerpos[0])).collect::<String>(),
                 ps::Motor::Interpretado(_) => "interpretado".into(),
             },

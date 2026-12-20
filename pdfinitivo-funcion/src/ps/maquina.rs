@@ -18,6 +18,20 @@ pub enum Instr {
     /// Ejecuta el bucle `plan`. `ins`: registros de entrada (variables y luego invariantes);
     /// `outs`: (índice de variable, registro destino).
     Bucle { plan: u32, ins: Vec<u32>, outs: Vec<(usize, u32)> },
+    // Carril estrecho: registros `f32` con enteros exactos (|v| <= 2^24) y booleanos. El
+    // compilador solo lo usa donde demuestra que el resultado es el mismo que en `f64`.
+    Op1E { o: Op1, d: u32, a: u32 },
+    Op2E { o: Op2, d: u32, a: u32, b: u32 },
+    /// Un operando constante: `a o k` o, con `inv`, `k o a`.
+    Op2KE { o: Op2, d: u32, a: u32, k: f32, inv: bool },
+    /// `a mod p` con `a >= 0`, `p >= 1` y `a + p <= 2^24`.
+    ModKE { d: u32, a: u32, p: f32 },
+    SelE { d: u32, c: u32, a: u32, b: u32 },
+    ConstE { d: u32, k: f32 },
+    /// Registro ancho `a` → estrecho `d`.
+    Estrechar { d: u32, a: u32 },
+    /// Registro estrecho `a` → ancho `d`.
+    Ensanchar { d: u32, a: u32 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -47,6 +61,8 @@ pub struct Programa {
     pub siempre_error: bool,
     pub instrs: Vec<Instr>,
     pub nregs: usize,
+    /// Registros del carril estrecho.
+    pub nregs_e: usize,
     pub consts: Vec<(u32, f64)>,
     /// Registro de cada entrada (u32::MAX si no se usa).
     pub entradas: Vec<u32>,
@@ -60,9 +76,11 @@ pub struct Programa {
 const TROZO: usize = 1 << 16;
 /// Carriles activos en la ventana de un bucle.
 const VENTANA: usize = 256;
+/// Puntos por trozo si hay carril estrecho: los registros en uso caben en la caché L1.
+const TROZO_ESTRECHO: usize = 1024;
 
 thread_local! {
-    static REGS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    static REGS: RefCell<(Vec<f64>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// Recorta a [lo, hi]; NaN da `lo`. El cero sale siempre como +0: los enteros de
@@ -86,21 +104,27 @@ impl Programa {
         }
         REGS.with(|celda| {
             let mut guard = celda.try_borrow_mut();
-            let mut propio = Vec::new();
-            let regs: &mut Vec<f64> = match guard {
+            let mut propio = (Vec::new(), Vec::new());
+            let (regs, regs_e): &mut (Vec<f64>, Vec<f32>) = match guard {
                 Ok(ref mut g) => g,
                 Err(_) => &mut propio,
             };
             // Trozo según la memoria de registros: grande si hay bucles (menos colas de
             // carriles rezagados), pequeño si no (cabe en caché).
             let presupuesto = if self.bucles.is_empty() { 1 << 19 } else { 1 << 24 };
-            let trozo = (presupuesto / (8 * self.nregs.max(1))).clamp(64, TROZO);
+            let mut trozo = (presupuesto / (8 * self.nregs.max(1) + 4 * self.nregs_e)).clamp(64, TROZO);
+            if self.nregs_e > 0 && self.bucles.is_empty() {
+                trozo = trozo.min(TROZO_ESTRECHO);
+            }
             let mut ini = 0;
             while ini < n {
                 let len = trozo.min(n - ini);
                 let cap = len;
                 if regs.len() < self.nregs * cap {
                     regs.resize(self.nregs * cap, 0.0);
+                }
+                if regs_e.len() < self.nregs_e * cap {
+                    regs_e.resize(self.nregs_e * cap, 0.0);
                 }
                 for &(r, v) in &self.consts {
                     regs[r as usize * cap..][..len].fill(v);
@@ -115,7 +139,7 @@ impl Programa {
                         d[p] = recortar(xs[(ini + p) * nin + i], lo, hi);
                     }
                 }
-                ejecutar(self, regs.as_mut_ptr(), cap, len);
+                ejecutar(self, regs.as_mut_ptr(), regs_e.as_mut_ptr(), cap, len);
                 for o in 0..nout {
                     let (lo, hi) = (rango[2 * o], rango[2 * o + 1]);
                     let s = &regs[self.salidas[o] as usize * cap..][..len];
@@ -158,6 +182,13 @@ struct Tabla {
     op2: unsafe fn(Op2, &mut [f64], &[f64], &[f64]),
     op1: unsafe fn(Op1, &mut [f64], &[f64]),
     sel: unsafe fn(&mut [f64], &[f64], &[f64], &[f64]),
+    op2e: unsafe fn(Op2, &mut [f32], &[f32], &[f32]),
+    op2ke: unsafe fn(Op2, &mut [f32], &[f32], f32, bool),
+    modke: unsafe fn(&mut [f32], &[f32], f32),
+    op1e: unsafe fn(Op1, &mut [f32], &[f32]),
+    sele: unsafe fn(&mut [f32], &[f32], &[f32], &[f32]),
+    estrechar: unsafe fn(&mut [f32], &[f64]),
+    ensanchar: unsafe fn(&mut [f64], &[f32]),
     /// Sucesos de una vuelta: (flags, guardia, iteraciones, fin, vuelta del punto de control
     /// de Brent, núcleo nuevo, punto de control de Brent, punto de control fijo).
     /// Índice = tamaño del núcleo (0 = genérico). Bits 8.. de flags: distancia al punto de
@@ -298,6 +329,143 @@ macro_rules! nucleos {
                 }
             }
 
+            $(#[$attr])*
+            pub unsafe fn op2e(o: Op2, z: &mut [f32], x: &[f32], y: &[f32]) {
+                let n = z.len();
+                let (x, y) = (&x[..n], &y[..n]);
+                macro_rules! b {
+                    ($e:expr) => {
+                        for i in 0..n {
+                            z[i] = $e(x[i], y[i]);
+                        }
+                    };
+                }
+                match o {
+                    Op2::Add => b!(|x: f32, y: f32| x + y),
+                    Op2::Sub => b!(|x: f32, y: f32| x - y),
+                    Op2::Mul => b!(|x: f32, y: f32| x * y),
+                    Op2::Lt => b!(|x: f32, y: f32| if x < y { 1.0 } else { 0.0 }),
+                    Op2::Le => b!(|x: f32, y: f32| if x <= y { 1.0 } else { 0.0 }),
+                    Op2::EqN | Op2::EqB => b!(|x: f32, y: f32| if x == y { 1.0 } else { 0.0 }),
+                    Op2::NeN | Op2::NeB => b!(|x: f32, y: f32| if x != y { 1.0 } else { 0.0 }),
+                    Op2::AndB => b!(|x: f32, y: f32| if x != 0.0 && y != 0.0 { 1.0 } else { 0.0 }),
+                    Op2::OrB => b!(|x: f32, y: f32| if x != 0.0 || y != 0.0 { 1.0 } else { 0.0 }),
+                    Op2::XorB => b!(|x: f32, y: f32| if (x != 0.0) != (y != 0.0) { 1.0 } else { 0.0 }),
+                    _ => unreachable!("operación sin carril estrecho: {o:?}"),
+                }
+            }
+
+            $(#[$attr])*
+            pub unsafe fn op2ke(o: Op2, z: &mut [f32], x: &[f32], k: f32, inv: bool) {
+                let n = z.len();
+                let x = &x[..n];
+                macro_rules! b {
+                    ($e:expr) => {
+                        for i in 0..n {
+                            z[i] = $e(x[i]);
+                        }
+                    };
+                }
+                match (o, inv) {
+                    (Op2::Add, _) => b!(|x: f32| x + k),
+                    (Op2::Sub, false) => b!(|x: f32| x - k),
+                    (Op2::Sub, true) => b!(|x: f32| k - x),
+                    (Op2::Mul, _) => b!(|x: f32| x * k),
+                    (Op2::Lt, false) => b!(|x: f32| if x < k { 1.0 } else { 0.0 }),
+                    (Op2::Lt, true) => b!(|x: f32| if k < x { 1.0 } else { 0.0 }),
+                    (Op2::Le, false) => b!(|x: f32| if x <= k { 1.0 } else { 0.0 }),
+                    (Op2::Le, true) => b!(|x: f32| if k <= x { 1.0 } else { 0.0 }),
+                    (Op2::EqN | Op2::EqB, _) => b!(|x: f32| if x == k { 1.0 } else { 0.0 }),
+                    (Op2::NeN | Op2::NeB, _) => b!(|x: f32| if x != k { 1.0 } else { 0.0 }),
+                    (Op2::AndB, _) => b!(|x: f32| if x != 0.0 && k != 0.0 { 1.0 } else { 0.0 }),
+                    (Op2::OrB, _) => b!(|x: f32| if x != 0.0 || k != 0.0 { 1.0 } else { 0.0 }),
+                    (Op2::XorB, _) => b!(|x: f32| if (x != 0.0) != (k != 0.0) { 1.0 } else { 0.0 }),
+                    _ => unreachable!("operación sin carril estrecho: {o:?}"),
+                }
+            }
+
+            /// Resto entero con divisor constante: `a - trunc(a/p) * p`, con el cociente
+            /// estimado en `f32`. Como `q * p <= a + p <= 2^24`, el resto provisional es exacto.
+            $(#[$attr])*
+            pub unsafe fn modke(z: &mut [f32], x: &[f32], p: f32) {
+                let n = z.len();
+                let x = &x[..n];
+                if p >= 8.0 {
+                    // Inverso sesgado hacia abajo: la estimación nunca pasa del cociente real y
+                    // se queda a menos de 6/p de él, así que al truncar sale q o q - 1 y el
+                    // resto provisional está en [0, 2p).
+                    let inv = (1.0 / p as f64 * (1.0 - 3.0 / 16777216.0)) as f32;
+                    for i in 0..n {
+                        let a = x[i];
+                        let r = super::resto_f32(a, super::trunc_f32(a * inv), p);
+                        let t = r - p;
+                        z[i] = if t >= 0.0 { t } else { r };
+                    }
+                } else {
+                    // Divisores pequeños: el cociente estimado se desvía como mucho en uno
+                    // hacia cualquier lado y el resto provisional está en [-p, 2p).
+                    let inv = 1.0 / p;
+                    for i in 0..n {
+                        let a = x[i];
+                        let r = super::resto_f32(a, super::trunc_f32(a * inv), p);
+                        let r = if r < 0.0 { r + p } else { r };
+                        z[i] = if r >= p { r - p } else { r };
+                    }
+                }
+            }
+
+            $(#[$attr])*
+            pub unsafe fn op1e(o: Op1, z: &mut [f32], x: &[f32]) {
+                let n = z.len();
+                let x = &x[..n];
+                match o {
+                    Op1::Copia => z.copy_from_slice(x),
+                    Op1::Neg => {
+                        for i in 0..n {
+                            z[i] = -x[i];
+                        }
+                    }
+                    Op1::Abs => {
+                        for i in 0..n {
+                            z[i] = x[i].abs();
+                        }
+                    }
+                    Op1::NotB => {
+                        for i in 0..n {
+                            z[i] = if x[i] == 0.0 { 1.0 } else { 0.0 };
+                        }
+                    }
+                    _ => unreachable!("operación sin carril estrecho: {o:?}"),
+                }
+            }
+
+            $(#[$attr])*
+            pub unsafe fn sele(z: &mut [f32], c: &[f32], x: &[f32], y: &[f32]) {
+                let n = z.len();
+                let (c, x, y) = (&c[..n], &x[..n], &y[..n]);
+                for i in 0..n {
+                    z[i] = if c[i] != 0.0 { x[i] } else { y[i] };
+                }
+            }
+
+            $(#[$attr])*
+            pub unsafe fn estrechar(z: &mut [f32], x: &[f64]) {
+                let n = z.len();
+                let x = &x[..n];
+                for i in 0..n {
+                    z[i] = x[i] as f32;
+                }
+            }
+
+            $(#[$attr])*
+            pub unsafe fn ensanchar(z: &mut [f64], x: &[f32]) {
+                let n = z.len();
+                let x = &x[..n];
+                for i in 0..n {
+                    z[i] = x[i] as f64;
+                }
+            }
+
             sucesos_fijo!([$($attr),*] suc1, sucesos1; 0: a0 b0 c0);
             sucesos_fijo!([$($attr),*] suc2, sucesos2; 0: a0 b0 c0, 1: a1 b1 c1);
             sucesos_fijo!([$($attr),*] suc3, sucesos3; 0: a0 b0 c0, 1: a1 b1 c1, 2: a2 b2 c2);
@@ -344,6 +512,35 @@ macro_rules! nucleos {
     };
 }
 
+/// Parte entera de un valor no negativo por debajo de 2^31.
+#[inline(always)]
+fn trunc_f32(x: f32) -> f32 {
+    // En x86 sin SSE4.1 `trunc` es una llamada; la ida y vuelta por entero se vectoriza siempre.
+    #[cfg(target_arch = "aarch64")]
+    {
+        x.trunc()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // SAFETY: quien llama garantiza 0 <= x < 2^31.
+        unsafe { x.to_int_unchecked::<i32>() as f32 }
+    }
+}
+
+/// `a - q * p`, exacto (el producto es un entero de hasta 2^24).
+#[inline(always)]
+fn resto_f32(a: f32, q: f32, p: f32) -> f32 {
+    // Al ser exacto, fundir o no el producto da lo mismo; en ARM es una instrucción menos.
+    #[cfg(target_arch = "aarch64")]
+    {
+        (-q).mul_add(p, a)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        a - q * p
+    }
+}
+
 nucleos!(generico, inline(never));
 #[cfg(target_arch = "x86_64")]
 nucleos!(avx2, target_feature(enable = "avx2"), inline(never));
@@ -356,6 +553,13 @@ macro_rules! tabla {
             op2: $m::op2,
             op1: $m::op1,
             sel: $m::sel,
+            op2e: $m::op2e,
+            op2ke: $m::op2ke,
+            modke: $m::modke,
+            op1e: $m::op1e,
+            sele: $m::sele,
+            estrechar: $m::estrechar,
+            ensanchar: $m::ensanchar,
             sucesos: [$m::sucesos_gen, $m::sucesos1, $m::sucesos2, $m::sucesos3, $m::sucesos4],
         }
     };
@@ -384,17 +588,35 @@ fn tabla() -> &'static Tabla {
     })
 }
 
-fn ejecutar(p: &Programa, base: *mut f64, cap: usize, len: usize) {
+fn ejecutar(p: &Programa, base: *mut f64, be: *mut f32, cap: usize, len: usize) {
     let k = tabla();
     for ins in &p.instrs {
-        // SAFETY: `base` apunta a nregs*cap f64 válidos y len <= cap.
+        // SAFETY: `base` apunta a nregs*cap f64 válidos, `be` a nregs_e*cap f32, y len <= cap.
         unsafe {
-            match ins {
-                Instr::Bucle { plan, ins, outs } => ejecutar_bucle(k, &p.bucles[*plan as usize], ins, outs, base, cap, len),
+            match *ins {
+                Instr::Bucle { plan, ref ins, ref outs } => ejecutar_bucle(k, &p.bucles[plan as usize], ins, outs, base, cap, len),
+                Instr::Op2E { o, d, a, b } => (k.op2e)(o, se_mut(be, d, cap, len), se(be, a, cap, len), se(be, b, cap, len)),
+                Instr::Op2KE { o, d, a, k: c, inv } => (k.op2ke)(o, se_mut(be, d, cap, len), se(be, a, cap, len), c, inv),
+                Instr::ModKE { d, a, p } => (k.modke)(se_mut(be, d, cap, len), se(be, a, cap, len), p),
+                Instr::Op1E { o, d, a } => (k.op1e)(o, se_mut(be, d, cap, len), se(be, a, cap, len)),
+                Instr::SelE { d, c, a, b } => (k.sele)(se_mut(be, d, cap, len), se(be, c, cap, len), se(be, a, cap, len), se(be, b, cap, len)),
+                Instr::ConstE { d, k: c } => se_mut(be, d, cap, len).fill(c),
+                Instr::Estrechar { d, a } => (k.estrechar)(se_mut(be, d, cap, len), sl(base, a, cap, len)),
+                Instr::Ensanchar { d, a } => (k.ensanchar)(sl_mut(base, d, cap, len), se(be, a, cap, len)),
                 _ => instr(k, ins, base, cap, len),
             }
         }
     }
+}
+
+#[inline(always)]
+unsafe fn se<'a>(base: *mut f32, r: u32, cap: usize, len: usize) -> &'a [f32] {
+    std::slice::from_raw_parts(base.add(r as usize * cap), len)
+}
+
+#[inline(always)]
+unsafe fn se_mut<'a>(base: *mut f32, r: u32, cap: usize, len: usize) -> &'a mut [f32] {
+    std::slice::from_raw_parts_mut(base.add(r as usize * cap), len)
 }
 
 #[inline(always)]
@@ -414,7 +636,8 @@ unsafe fn instr(k: &Tabla, ins: &Instr, base: *mut f64, cap: usize, len: usize) 
         Instr::Op2 { o, d, a, b } => (k.op2)(o, sl_mut(base, d, cap, len), sl(base, a, cap, len), sl(base, b, cap, len)),
         Instr::Op1 { o, d, a } => (k.op1)(o, sl_mut(base, d, cap, len), sl(base, a, cap, len)),
         Instr::Sel { d, c, a, b } => (k.sel)(sl_mut(base, d, cap, len), sl(base, c, cap, len), sl(base, a, cap, len), sl(base, b, cap, len)),
-        Instr::Bucle { .. } => unreachable!(),
+        // Los bucles y el carril estrecho solo existen en el nivel superior.
+        _ => unreachable!(),
     }
 }
 

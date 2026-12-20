@@ -29,12 +29,11 @@ impl Tipo4 {
             return Err(Error::Definicion("tipo 4: Domain y Range obligatorios y pares".into()));
         }
         let items = sintaxis::analizar(codigo)?;
-        let nin = dominio.len() / 2;
         let nout = rango.len() / 2;
         let motor = if interpretar {
             Motor::Interpretado(Interprete::nuevo(&items))
         } else {
-            match compilar::compilar(&items, nin, nout, &Opciones { sin_ciclos }) {
+            match compilar::compilar(&items, dominio, nout, &Opciones { sin_ciclos }) {
                 Ok((p, e)) => Motor::Compilado(p, e),
                 Err(_) => Motor::Interpretado(Interprete::nuevo(&items)),
             }

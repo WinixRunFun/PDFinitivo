@@ -16,7 +16,7 @@
 
 use super::ir::{Dag, Dinamico, Estado, FxMapa, Id, Nodo, Simb, Ty};
 use super::maquina::{Instr, PlanBucle, Programa};
-use super::ops::{Op1, Op2};
+use super::ops::{self, Op1, Op2};
 use super::sintaxis::Item;
 
 const PERIODO_MAX: usize = 8;
@@ -105,7 +105,8 @@ pub struct Opciones {
     pub sin_ciclos: bool,
 }
 
-pub fn compilar(items: &[Item], nin: usize, nout: usize, op: &Opciones) -> Result<(Programa, Estadisticas), Dinamico> {
+pub fn compilar(items: &[Item], dominio: &[f64], nout: usize, op: &Opciones) -> Result<(Programa, Estadisticas), Dinamico> {
+    let nin = dominio.len() / 2;
     let mut dag = Dag::nuevo();
     let mut est = Estadisticas::default();
 
@@ -196,7 +197,7 @@ pub fn compilar(items: &[Item], nin: usize, nout: usize, op: &Opciones) -> Resul
     let salidas: Vec<Id> = if siempre_error { Vec::new() } else { e.pila[e.pila.len() - nout..].to_vec() };
     let err = if siempre_error { None } else { Some(e.err) };
 
-    let prog = generar_principal(&mut dag, &mut bucles, &salidas, err, nin, op, &mut est);
+    let prog = generar_principal(&mut dag, &mut bucles, &salidas, err, dominio, op, &mut est);
     est.nodos = dag.nodos.len();
     let mut prog = prog;
     prog.siempre_error = siempre_error;
@@ -405,10 +406,11 @@ fn generar_principal(
     bucles: &mut [BucleIR],
     salidas: &[Id],
     err: Option<Id>,
-    nin: usize,
+    dominio: &[f64],
     op: &Opciones,
     est: &mut Estadisticas,
 ) -> Programa {
+    let nin = dominio.len() / 2;
     let mut raices: Vec<Id> = salidas.to_vec();
     if let Some(e) = err {
         raices.push(e);
@@ -453,18 +455,10 @@ fn generar_principal(
         usos.push((ins, outs));
     }
 
-    // Registros fijos: constantes y entradas.
-    let mut fijos: FxMapa<Id, u32> = FxMapa::default();
-    let mut consts = Vec::new();
-    let mut nfijos = 0u32;
-    for &i in &orden {
-        if let Nodo::Const(bits, _) = dag.nodo(i) {
-            fijos.insert(i, nfijos);
-            consts.push((nfijos, f64::from_bits(bits)));
-            nfijos += 1;
-        }
-    }
+    // Registros fijos: las entradas. Las constantes toman registro cuando alguien las pide.
     let mut entradas = vec![u32::MAX; nin];
+    let mut fijos: FxMapa<Id, u32> = FxMapa::default();
+    let mut nfijos = 0u32;
     for &i in &orden {
         if let Nodo::Entrada(k) = dag.nodo(i) {
             fijos.insert(i, nfijos);
@@ -486,18 +480,327 @@ fn generar_principal(
             _ => eventos.push(Evento::Nodo(i)),
         }
     }
-    let usos_ref = &usos;
-    let (instrs, nregs, reg) = emitir(dag, &eventos, &raices, &[], &fijos, nfijos, &|l| usos_ref[l as usize].clone());
+    let rg = rangos(dag, &orden, dominio);
+    let err = err.filter(|&e| dag.constante(e) != Some(0.0));
+    let mut raices: Vec<Id> = salidas.to_vec();
+    raices.extend(err);
+    let m = emitir_principal(dag, &eventos, &raices, fijos, nfijos, &rg, &usos);
     Programa {
         siempre_error: false,
-        instrs,
-        nregs: nregs as usize,
-        consts,
+        instrs: m.instrs,
+        nregs: m.nregs as usize,
+        nregs_e: m.nregs_e as usize,
+        consts: m.consts,
         entradas,
-        salidas: salidas.iter().map(|s| reg[s]).collect(),
-        err: err.and_then(|e| if dag.constante(e) == Some(0.0) { None } else { Some(reg[&e]) }),
+        salidas: salidas.iter().map(|s| m.reg[s]).collect(),
+        err: err.map(|e| m.reg[&e]),
         bucles: planes.into_iter().map(|p| p.unwrap_or_default()).collect(),
     }
+}
+
+/// Lo que se sabe del valor de un nodo: está en [lo, hi] y, si `entero`, no tiene decimales.
+#[derive(Clone, Copy)]
+struct Rango {
+    lo: f64,
+    hi: f64,
+    entero: bool,
+}
+
+/// Mayor entero que el carril estrecho (`f32`) representa sin huecos.
+const ESTRECHO_MAX: f64 = 16777216.0;
+/// Las cotas enteras se calculan en `f64`: por encima de 2^53 ya no serían exactas.
+const COTA_MAX: f64 = 9007199254740992.0;
+
+impl Rango {
+    fn estrecho(&self) -> bool {
+        self.entero && self.lo.abs() <= ESTRECHO_MAX && self.hi.abs() <= ESTRECHO_MAX
+    }
+}
+
+/// Intervalo de cada nodo del nivel superior (los que no aparecen no tienen cota conocida).
+/// Solo se propagan cotas exactas: enteros por debajo de 2^53 y operaciones monótonas.
+fn rangos(dag: &Dag, orden: &[Id], dominio: &[f64]) -> FxMapa<Id, Rango> {
+    let mut m: FxMapa<Id, Rango> = FxMapa::default();
+    let ent = |lo: f64, hi: f64| (lo.abs() <= COTA_MAX && hi.abs() <= COTA_MAX).then_some(Rango { lo, hi, entero: true });
+    for &i in orden {
+        let g = |x: Id| m.get(&x).copied();
+        let r: Option<Rango> = if dag.ty(i) == Ty::B {
+            Some(Rango { lo: 0.0, hi: 1.0, entero: true })
+        } else {
+            match dag.nodo(i) {
+                Nodo::Const(b, _) => {
+                    let v = f64::from_bits(b);
+                    v.is_finite().then_some(Rango { lo: v, hi: v, entero: v.trunc() == v })
+                }
+                Nodo::Entrada(k) => {
+                    let (a, b) = (dominio[2 * k as usize], dominio[2 * k as usize + 1]);
+                    (a.is_finite() && b.is_finite()).then_some(Rango { lo: a.min(b), hi: a.max(b), entero: false })
+                }
+                Nodo::Op1(o, x) => g(x).and_then(|r| match o {
+                    Op1::Neg => Some(Rango { lo: -r.hi, hi: -r.lo, entero: r.entero }),
+                    Op1::Abs => {
+                        let (a, b) = (r.lo.abs(), r.hi.abs());
+                        let lo = if r.lo <= 0.0 && r.hi >= 0.0 { 0.0 } else { a.min(b) };
+                        Some(Rango { lo, hi: a.max(b), entero: r.entero })
+                    }
+                    Op1::Trunc => ent(r.lo.trunc(), r.hi.trunc()),
+                    Op1::Floor => ent(r.lo.floor(), r.hi.floor()),
+                    Op1::Ceil => ent(r.lo.ceil(), r.hi.ceil()),
+                    Op1::Round => ent(ops::redondear(r.lo), ops::redondear(r.hi)),
+                    _ => None,
+                }),
+                Nodo::Op2(o, x, y) => match (o, g(x), g(y)) {
+                    (Op2::Add, Some(a), Some(b)) if a.entero && b.entero => ent(a.lo + b.lo, a.hi + b.hi),
+                    (Op2::Sub, Some(a), Some(b)) if a.entero && b.entero => ent(a.lo - b.hi, a.hi - b.lo),
+                    (Op2::Mul, Some(a), Some(b)) if a.entero && b.entero => {
+                        let v = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi];
+                        ent(v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+                    }
+                    // Resto truncado: signo del dividendo y menor que el divisor.
+                    (Op2::Mod, Some(a), Some(b)) if b.lo == b.hi && b.lo.trunc() != 0.0 && b.lo.abs() <= COTA_MAX && a.lo.abs() <= COTA_MAX && a.hi.abs() <= COTA_MAX => {
+                        let tope = b.lo.trunc().abs() - 1.0;
+                        let lo = if a.lo < 0.0 { -tope.min((-a.lo).trunc()) } else { 0.0 };
+                        let hi = if a.hi > 0.0 { tope.min(a.hi.trunc()) } else { 0.0 };
+                        ent(lo, hi)
+                    }
+                    _ => None,
+                },
+                Nodo::Sel(_, a, b) => match (g(a), g(b)) {
+                    (Some(a), Some(b)) => Some(Rango { lo: a.lo.min(b.lo), hi: a.hi.max(b.hi), entero: a.entero && b.entero }),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        if let Some(r) = r {
+            m.insert(i, r);
+        }
+    }
+    m
+}
+
+/// ¿El nodo se puede calcular en el carril estrecho con el mismo resultado que en `f64`?
+/// Hace falta que él y sus operandos sean enteros de hasta 2^24 (o booleanos): entonces
+/// sumas, restas y productos son exactos también en `f32`.
+fn nodo_estrecho(dag: &Dag, i: Id, rg: &FxMapa<Id, Rango>) -> bool {
+    let est = |x: Id| rg.get(&x).is_some_and(|r| r.estrecho());
+    if !est(i) {
+        return false;
+    }
+    match dag.nodo(i) {
+        Nodo::Op1(o, x) => matches!(o, Op1::Neg | Op1::Abs | Op1::NotB | Op1::Trunc | Op1::Floor | Op1::Ceil | Op1::Round) && est(x),
+        Nodo::Op2(o, x, y) => match o {
+            Op2::Add | Op2::Sub | Op2::Mul | Op2::Lt | Op2::Le | Op2::EqN | Op2::NeN | Op2::EqB | Op2::NeB | Op2::AndB | Op2::OrB | Op2::XorB => est(x) && est(y),
+            Op2::Mod => match (rg.get(&x), dag.constante(y)) {
+                (Some(a), Some(p)) => a.estrecho() && a.lo >= 0.0 && p.trunc() == p && p >= 1.0 && a.hi + p <= ESTRECHO_MAX,
+                _ => false,
+            },
+            _ => false,
+        },
+        Nodo::Sel(c, a, b) => est(c) && est(a) && est(b),
+        _ => false,
+    }
+}
+
+struct Emitido {
+    instrs: Vec<Instr>,
+    nregs: u32,
+    nregs_e: u32,
+    consts: Vec<(u32, f64)>,
+    /// Registro ancho de cada raíz.
+    reg: FxMapa<Id, u32>,
+}
+
+/// Código del nivel superior, con dos juegos de registros: anchos (`f64`) y estrechos (`f32`).
+/// Un nodo puede tener copia en los dos; las conversiones se emiten cuando alguien las pide.
+struct Mixto<'a> {
+    dag: &'a Dag,
+    instrs: Vec<Instr>,
+    ancho: Asignador,
+    estr: Asignador,
+    rw: FxMapa<Id, u32>,
+    re: FxMapa<Id, u32>,
+    consts: Vec<(u32, f64)>,
+}
+
+impl Mixto<'_> {
+    fn w(&mut self, id: Id) -> u32 {
+        if let Some(&r) = self.rw.get(&id) {
+            return r;
+        }
+        let r = if let Some(v) = self.dag.constante(id) {
+            // Registro nuevo, nunca reutilizado: se rellena una vez al empezar el lote.
+            self.ancho.nregs += 1;
+            self.consts.push((self.ancho.nregs - 1, v));
+            self.ancho.nregs - 1
+        } else {
+            let d = self.ancho.tomar();
+            self.instrs.push(Instr::Ensanchar { d, a: self.re[&id] });
+            d
+        };
+        self.rw.insert(id, r);
+        r
+    }
+
+    fn e(&mut self, id: Id) -> u32 {
+        if let Some(&r) = self.re.get(&id) {
+            return r;
+        }
+        let d = self.estr.tomar();
+        match self.dag.constante(id) {
+            Some(v) => self.instrs.push(Instr::ConstE { d, k: v as f32 }),
+            None => self.instrs.push(Instr::Estrechar { d, a: self.rw[&id] }),
+        }
+        self.re.insert(id, d);
+        d
+    }
+
+    /// Devuelve los registros de un nodo que ya no se usa (las constantes anchas se quedan).
+    fn soltar(&mut self, id: Id, fijos: &FxMapa<Id, u32>) {
+        if fijos.contains_key(&id) {
+            return;
+        }
+        if let Some(r) = self.re.remove(&id) {
+            self.estr.libres.push(r);
+        }
+        if self.dag.constante(id).is_none() {
+            if let Some(r) = self.rw.remove(&id) {
+                self.ancho.libres.push(r);
+            }
+        }
+    }
+}
+
+fn emitir_principal(
+    dag: &Dag,
+    eventos: &[Evento],
+    raices: &[Id],
+    fijos: FxMapa<Id, u32>,
+    base: u32,
+    rg: &FxMapa<Id, Rango>,
+    usos: &[(Vec<Id>, Vec<(usize, Id)>)],
+) -> Emitido {
+    // Último uso de cada nodo.
+    let mut ultimo: FxMapa<Id, usize> = FxMapa::default();
+    for (p, ev) in eventos.iter().enumerate() {
+        match *ev {
+            Evento::Nodo(id) => dag.hijos(id, &mut |h| {
+                ultimo.insert(h, p);
+            }),
+            Evento::Bucle(l) => {
+                for &h in &usos[l as usize].0 {
+                    ultimo.insert(h, p);
+                }
+            }
+        }
+    }
+    for &r in raices {
+        ultimo.insert(r, usize::MAX);
+    }
+    let mut m = Mixto {
+        dag,
+        instrs: Vec::new(),
+        ancho: Asignador { libres: Vec::new(), nregs: base },
+        estr: Asignador { libres: Vec::new(), nregs: 0 },
+        rw: fijos.clone(),
+        re: FxMapa::default(),
+        consts: Vec::new(),
+    };
+    let mut ops: Vec<Id> = Vec::with_capacity(3);
+    for (p, ev) in eventos.iter().enumerate() {
+        ops.clear();
+        match *ev {
+            Evento::Nodo(id) => {
+                // Los operandos primero (pueden emitir conversiones); el destino después,
+                // para que nunca coincida con uno de ellos.
+                if nodo_estrecho(dag, id, rg) {
+                    let ins = match dag.nodo(id) {
+                        Nodo::Op1(o, x) => {
+                            let a = m.e(x);
+                            let o = if matches!(o, Op1::Neg | Op1::Abs | Op1::NotB) { o } else { Op1::Copia };
+                            Instr::Op1E { o, d: 0, a }
+                        }
+                        Nodo::Op2(o, x, y) => match (dag.constante(x), dag.constante(y)) {
+                            (_, Some(k)) if o == Op2::Mod => Instr::ModKE { d: 0, a: m.e(x), p: k as f32 },
+                            (None, Some(k)) => Instr::Op2KE { o, d: 0, a: m.e(x), k: k as f32, inv: false },
+                            (Some(k), None) => Instr::Op2KE { o, d: 0, a: m.e(y), k: k as f32, inv: true },
+                            _ => {
+                                let (a, b) = (m.e(x), m.e(y));
+                                Instr::Op2E { o, d: 0, a, b }
+                            }
+                        },
+                        Nodo::Sel(c, x, y) => {
+                            let (c, a, b) = (m.e(c), m.e(x), m.e(y));
+                            Instr::SelE { d: 0, c, a, b }
+                        }
+                        n => unreachable!("nodo sin instrucción: {n:?}"),
+                    };
+                    let nd = m.estr.tomar();
+                    m.re.insert(id, nd);
+                    m.instrs.push(match ins {
+                        Instr::Op1E { o, a, .. } => Instr::Op1E { o, d: nd, a },
+                        Instr::Op2E { o, a, b, .. } => Instr::Op2E { o, d: nd, a, b },
+                        Instr::Op2KE { o, a, k, inv, .. } => Instr::Op2KE { o, d: nd, a, k, inv },
+                        Instr::ModKE { a, p, .. } => Instr::ModKE { d: nd, a, p },
+                        Instr::SelE { c, a, b, .. } => Instr::SelE { d: nd, c, a, b },
+                        _ => unreachable!(),
+                    });
+                } else {
+                    let ins = match dag.nodo(id) {
+                        Nodo::Op1(o, x) => Instr::Op1 { o, d: 0, a: m.w(x) },
+                        Nodo::Op2(o, x, y) => {
+                            let (a, b) = (m.w(x), m.w(y));
+                            Instr::Op2 { o, d: 0, a, b }
+                        }
+                        Nodo::Sel(c, x, y) => {
+                            let (c, a, b) = (m.w(c), m.w(x), m.w(y));
+                            Instr::Sel { d: 0, c, a, b }
+                        }
+                        n => unreachable!("nodo sin instrucción: {n:?}"),
+                    };
+                    let nd = m.ancho.tomar();
+                    m.rw.insert(id, nd);
+                    m.instrs.push(match ins {
+                        Instr::Op1 { o, a, .. } => Instr::Op1 { o, d: nd, a },
+                        Instr::Op2 { o, a, b, .. } => Instr::Op2 { o, d: nd, a, b },
+                        Instr::Sel { c, a, b, .. } => Instr::Sel { d: nd, c, a, b },
+                        _ => unreachable!(),
+                    });
+                }
+                dag.hijos(id, &mut |h| {
+                    if !ops.contains(&h) {
+                        ops.push(h)
+                    }
+                });
+                if !ultimo.contains_key(&id) {
+                    m.soltar(id, &fijos);
+                }
+            }
+            Evento::Bucle(l) => {
+                let (ins, outs) = &usos[l as usize];
+                let rins: Vec<u32> = ins.iter().map(|&x| m.w(x)).collect();
+                let mut routs = Vec::new();
+                for &(k, id) in outs {
+                    let d = m.ancho.tomar();
+                    m.rw.insert(id, d);
+                    routs.push((k, d));
+                }
+                m.instrs.push(Instr::Bucle { plan: l, ins: rins, outs: routs });
+                for &h in ins {
+                    if !ops.contains(&h) {
+                        ops.push(h)
+                    }
+                }
+            }
+        }
+        for &h in &ops {
+            if ultimo.get(&h) == Some(&p) {
+                m.soltar(h, &fijos);
+            }
+        }
+    }
+    let reg: FxMapa<Id, u32> = raices.iter().map(|&r| (r, m.w(r))).collect();
+    Emitido { instrs: m.instrs, nregs: m.ancho.nregs, nregs_e: m.estr.nregs, consts: m.consts, reg }
 }
 
 /// ¿Alguna ranura necesaria depende de la invariante `s`?

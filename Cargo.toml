@@ -4,7 +4,7 @@ members = ["pdfinitivo-inflate", "pdfinitivo-funcion", "pdfinitivo-fuentes", "pd
 
 [workspace.package]
 edition = "2021"
-version = "0.1.4"
+version = "0.1.5"
 license = "MIT"
 
 [profile.release]

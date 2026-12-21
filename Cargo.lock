@@ -13,29 +13,29 @@ dependencies = [
 
 [[package]]
 name = "pdfinitivo-arena"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "pdfinitivo-motor",
 ]
 
 [[package]]
 name = "pdfinitivo-fuentes"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "pdfinitivo-funcion"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "pdfinitivo-inflate"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "flate2",
 ]
 
 [[package]]
 name = "pdfinitivo-motor"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "pdfinitivo-fuentes",
  "pdfinitivo-funcion",

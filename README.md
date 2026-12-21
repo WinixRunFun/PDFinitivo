@@ -23,20 +23,24 @@ Lo que tarda en dibujar cada página de la arena a 1000 píxeles, en un Ryzen 7 
 
 | PDF | Tiempo | Memoria | Error |
 |---|---:|---:|---:|
-| fractal | 0,06 s | 112 MB | |
-| gigapixel | 3,04 s | 4327 MB | |
-| abismo | 1,50 s | 2119 MB | |
-| malla | 0,24 s | 520 MB | |
-| infinito, página 1 | 0,03 s | 146 MB | |
-| infinito, página 982.335 | 0,41 s | 708 MB | |
-| infinito, página 999.999 | 0,42 s | 693 MB | |
-| babel, página 1 | 0,04 s | 33 MB | 3,26 |
-| babel, página 2 | 0,10 s | 113 MB | 2,19 |
-| oraculo | 0,11 s | 33 MB | 0,04 |
-| guiones | 0,06 s | 27 MB | 2,58 |
-| ovillo | 0,33 s | 195 MB | 0,61 |
+| fractal | 0,03 s | 73 MB |  |
+| gigapixel | 0,98 s | 664 MB |  |
+| abismo | 0,87 s | 1492 MB |  |
+| malla | 0,19 s | 382 MB |  |
+| infinito, página 1 | 0,02 s | 141 MB |  |
+| infinito, página 982.335 | 0,31 s | 717 MB |  |
+| infinito, página 999.999 | 0,31 s | 702 MB |  |
+| babel, página 1 | 0,01 s | 30 MB | 0,32 |
+| babel, página 2 | 0,02 s | 36 MB | 0,76 |
+| oraculo | 0,07 s | 37 MB | 0,04 |
+| firmamento | 0,16 s | 38 MB | 0,01 |
+| enigma | 1,76 s | 161 MB | 0,00 |
+| guiones | 0,01 s | 24 MB | 0,32 |
+| ovillo | 0,46 s | 197 MB | 0,61 |
+| cebolla | 0,63 s | 312 MB | 0,31 |
+| helipuerto | 2,03 s | 753 MB | 0,00 |
 
-El error es la diferencia media por píxel, de 0 a 255, con la solución que calcula la propia arena. Solo existe para cuatro de los PDF. Las medidas son nuestras, no de la arena.
+El error es la diferencia media por píxel, de 0 a 255, con la solución que calcula la propia arena. Solo existe para los PDF que traen solución. Las medidas son nuestras, no de la arena.
 
 ## Qué no hace
 

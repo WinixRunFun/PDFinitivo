@@ -126,7 +126,10 @@ impl Lienzo {
         let mut f = Franja::new(self.w, y0 as i32, hb);
         f.reparto = Some((repartos, i));
         f.lista_raiz = lista as *const Lista;
-        Some(f.dibujar_sobre(lista, base, sel))
+        f.coger_trastos();
+        let px = f.dibujar_sobre(lista, base, sel);
+        f.dejar_trastos();
+        Some(px)
     }
 
     pub fn pintar(&mut self, lista: &Lista) {
@@ -238,23 +241,15 @@ impl Lienzo {
         let trozos: Vec<std::sync::Mutex<&mut [u8]>> = out.chunks_mut(w * af * 3).map(std::sync::Mutex::new).collect();
         let yo = &self;
         crate::hilos::para_cada(nf, self.hilos, |i| {
-            thread_local! {
-                static RESERVA: std::cell::RefCell<Vec<Px>> = const { std::cell::RefCell::new(Vec::new()) };
-            }
             let hb = af.min(h - i * af);
-            let base = bases[i].lock().unwrap().take().unwrap_or_else(|| {
-                let mut v = RESERVA.with(|r| r.take());
-                v.clear();
-                v.resize(w * hb, yo.ini);
-                v
-            });
+            let base = bases[i].lock().unwrap().take().unwrap_or_else(|| coger_fondo(w * hb, yo.ini));
             let px = if vacia {
                 base
             } else {
                 yo.pintar_franja(i, Some(base), lista, &repartos, seleccion.as_ref().map(|s| s[i].as_slice())).unwrap()
             };
             a_rgb8_en(&px, &mut trozos[i].lock().unwrap());
-            RESERVA.with(|r| *r.borrow_mut() = px);
+            dejar_fondo(px);
         });
         drop(trozos);
         out
@@ -420,6 +415,8 @@ struct Franja<'r> {
     capas: Vec<Capa>,
     /// Capas de grupos ya cerrados, para no pedir memoria en cada grupo.
     libres: Vec<Vec<Px>>,
+    /// Máscaras de recortes ya cerrados.
+    m_libres: Vec<Vec<f32>>,
     recortes: Vec<Recorte>,
     acc: Acumulador,
     celdas: crate::raster::Celdas,
@@ -592,7 +589,80 @@ fn vacia(c: &[i32; 4]) -> bool {
     c[2] <= c[0] || c[3] <= c[1]
 }
 
+/// Búferes de trabajo de una franja, que pasan de una a la siguiente (y de una página a
+/// otra): la memoria recién pedida al sistema cuesta más que pintarla.
+#[derive(Default)]
+struct Trastos {
+    libres: Vec<Vec<Px>>,
+    m_libres: Vec<Vec<f32>>,
+    acc: Acumulador,
+    cob: Vec<f32>,
+    factor: Vec<f32>,
+    fila_src: Vec<Px>,
+}
+
+static TRASTOS: std::sync::Mutex<Vec<Trastos>> = std::sync::Mutex::new(Vec::new());
+/// Juegos de trastos que se guardan, y capas y máscaras por juego.
+const MAX_TRASTOS: usize = 64;
+const MAX_LIBRES: usize = 4;
+
+/// Búferes de franja en coma flotante (la capa de fondo) que ya se han convertido a 8 bits.
+static FONDOS: std::sync::Mutex<Vec<Vec<Px>>> = std::sync::Mutex::new(Vec::new());
+
+fn coger_fondo(n: usize, ini: Px) -> Vec<Px> {
+    let mut v = FONDOS.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
+    v.clear();
+    v.resize(n, ini);
+    v
+}
+
+fn dejar_fondo(v: Vec<Px>) {
+    let mut f = FONDOS.lock().unwrap_or_else(|e| e.into_inner());
+    if f.len() < MAX_TRASTOS {
+        f.push(v);
+    }
+}
+
 impl<'r> Franja<'r> {
+    fn coger_trastos(&mut self) {
+        let Some(t) = TRASTOS.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return };
+        self.libres = t.libres;
+        self.m_libres = t.m_libres;
+        self.acc = t.acc;
+        self.cob = t.cob;
+        self.factor = t.factor;
+        self.fila_src = t.fila_src;
+    }
+
+    fn dejar_trastos(&mut self) {
+        use std::mem::take;
+        for r in self.recortes.drain(..) {
+            self.m_libres.push(r.m);
+        }
+        self.libres.truncate(MAX_LIBRES);
+        self.m_libres.truncate(MAX_LIBRES);
+        let t = Trastos {
+            libres: take(&mut self.libres),
+            m_libres: take(&mut self.m_libres),
+            acc: take(&mut self.acc),
+            cob: take(&mut self.cob),
+            factor: take(&mut self.factor),
+            fila_src: take(&mut self.fila_src),
+        };
+        let mut g = TRASTOS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() < MAX_TRASTOS {
+            g.push(t);
+        }
+    }
+
+    /// Una máscara de recorte de `n` valores a cero.
+    fn mascara_nueva(&mut self, n: usize) -> Vec<f32> {
+        let mut m = self.m_libres.pop().unwrap_or_default();
+        m.clear();
+        m.resize(n, 0.0);
+        m
+    }
+
     fn new(w: usize, y0: i32, h: usize) -> Franja<'r> {
         Franja {
             reparto: None,
@@ -602,6 +672,7 @@ impl<'r> Franja<'r> {
             h,
             capas: Vec::new(),
             libres: Vec::new(),
+            m_libres: Vec::new(),
             recortes: Vec::new(),
             acc: Acumulador::default(),
             celdas: Default::default(),
@@ -690,7 +761,11 @@ impl<'r> Franja<'r> {
                     match self.recortes.last_mut() {
                         Some(r) if r.iguales > 0 => r.iguales -= 1,
                         _ => {
-                            self.recortes.pop();
+                            if let Some(r) = self.recortes.pop() {
+                                if r.m.capacity() > 0 && self.m_libres.len() < MAX_LIBRES {
+                                    self.m_libres.push(r.m);
+                                }
+                            }
                         }
                     }
                 }
@@ -1126,7 +1201,7 @@ impl<'r> Franja<'r> {
             r.caja = c;
             return true;
         }
-        let mut m = vec![0.0f32; w * h];
+        let mut m = self.mascara_nueva(w * h);
         let y0 = self.y0;
         let previo = self.recortes.last();
         for yy in 0..rh {
@@ -1259,6 +1334,44 @@ impl<'r> Franja<'r> {
             Cobertura::Area(r) => r,
             Cobertura::Estadistica => Regla::Estadistica,
         };
+        if let (Fuente::Color(col), Modo::Normal, None) = (fuente, comp.modo, &comp.mascara) {
+            // Color liso: la cobertura se recorre por tramos y se pinta según sale, sin
+            // guardarla. El interior de la forma es un tramo entero que solo hay que rellenar.
+            let (w, y0, alfa) = (self.w, self.y0, comp.alfa);
+            let lleno = [col[0], col[1], col[2], 1.0];
+            let recorte = self.recortes.last();
+            let capa = self.capas.last_mut().unwrap();
+            for yy in 0..rh {
+                let base = ((c[1] - y0) as usize + yy) * w + c[0] as usize;
+                let fila = &mut capa.px[base..base + rw];
+                let m = recorte.map(|r| &r.m[base..base + rw]);
+                self.acc.tramos(regla, yy, |x, n, cob| {
+                    let k = cob * alfa;
+                    if k <= 0.0 {
+                        return;
+                    }
+                    let Some(m) = m else {
+                        if k >= 1.0 {
+                            fila[x..x + n].fill(lleno);
+                        } else {
+                            let q = 1.0 - k;
+                            for d in &mut fila[x..x + n] {
+                                *d = [col[0] * k + d[0] * q, col[1] * k + d[1] * q, col[2] * k + d[2] * q, k + d[3] * q];
+                            }
+                        }
+                        return;
+                    };
+                    for (d, &km) in fila[x..x + n].iter_mut().zip(&m[x..x + n]) {
+                        let k = k * km;
+                        if k > 0.0 {
+                            let q = 1.0 - k;
+                            *d = [col[0] * k + d[0] * q, col[1] * k + d[1] * q, col[2] * k + d[2] * q, k + d[3] * q];
+                        }
+                    }
+                });
+            }
+            return;
+        }
         self.acc.cobertura(regla, &mut self.cob);
         if forma.segs.len() > 100_000 && std::env::var_os("PDFINITIVO_PERF").is_some() {
             eprintln!("franja y0={} acumular {:?} total {:?} segs_franja {}", self.y0, t1, t0.elapsed(), sub.map_or(forma.segs.len(), |s| s.len()));
@@ -1351,12 +1464,30 @@ pub fn a_rgb8(px: &[Px]) -> Vec<u8> {
 
 /// Premultiplicado sobre blanco → RGB de 8 bits, en `out` (3 bytes por píxel).
 fn a_rgb8_en(px: &[Px], out: &mut [u8]) {
-    for (p, o) in px.iter().zip(out.chunks_exact_mut(3)) {
-        let k = 1.0 - p[3].clamp(0.0, 1.0);
-        for c in 0..3 {
-            let x = (p[c] + k).clamp(0.0, 1.0);
-            o[c] = (x * 255.0 + 0.5) as u8;
+    // Sobre blanco. `max` y `min` (no `clamp`) dejan en 0 lo que no sea un número, y con el
+    // valor ya entre 0 y 255,5 la conversión a entero no necesita comprobar nada.
+    #[inline(always)]
+    fn uno(p: &Px) -> [u8; 4] {
+        let k = 1.0 - p[3].max(0.0).min(1.0);
+        let mut o = [0u8; 4];
+        for c in 0..4 {
+            let x = (p[c] + k).max(0.0).min(1.0) * 255.0 + 0.5;
+            // SAFETY: 0 ≤ x ≤ 255,5.
+            o[c] = unsafe { x.to_int_unchecked::<i32>() } as u8;
         }
+        o
+    }
+    let n = px.len().min(out.len() / 3);
+    // De cuatro en cuatro, con el cuarto octeto de cada píxel pisado por el siguiente.
+    let enteros = n.saturating_sub(1);
+    for (p, o) in px[..enteros].iter().zip(out.chunks_exact_mut(3)) {
+        let v = uno(p);
+        // SAFETY: tras el píxel `i < n - 1` quedan al menos 3 octetos más en `out`.
+        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), o.as_mut_ptr(), 4) };
+    }
+    if n > 0 {
+        let v = uno(&px[n - 1]);
+        out[(n - 1) * 3..n * 3].copy_from_slice(&v[..3]);
     }
 }
 

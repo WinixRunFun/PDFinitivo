@@ -214,6 +214,7 @@ impl<'d> Interprete<'d> {
         let nuevo = || Self::new(self.doc, self.caches, ancho, alto, self.ctm_base, self.est.recursos.clone());
         let lotes = std::thread::scope(|s| {
             s.spawn(|| {
+                let t_inf = std::time::Instant::now();
                 let _ = pdfinitivo_inflate::zlib_paralelo_soltando(crudo, hilos, &|off, b| {
                     if b.is_empty() { return; }
                     let mut g = cola.lock().unwrap();
@@ -224,6 +225,7 @@ impl<'d> Interprete<'d> {
                     g.trozos.insert(off, v);
                     cv.notify_all();
                 }, soltar);
+                if traza { eprintln!("en flujo: descompresión terminada a los {:?}", t_inf.elapsed()); }
                 cola.lock().unwrap().fin = true;
                 cv.notify_all();
             });
@@ -235,7 +237,9 @@ impl<'d> Interprete<'d> {
                 let mut minimo = objetivo;
                 let mut prefijo = nuevo();
                 let (mut roto, mut fin, mut lotes) = (false, false, 0usize);
+                let mut tiempos = [std::time::Duration::ZERO; 4];
                 loop {
+                    let t0 = std::time::Instant::now();
                     // Juntar lo que haya llegado seguido, hasta tener un grupo o el final.
                     while !roto && !fin && buf.len() < minimo {
                         let mut g = cola.lock().unwrap();
@@ -306,6 +310,8 @@ impl<'d> Interprete<'d> {
                         entregar(it.lista);
                         break;
                     }
+                    tiempos[0] += t0.elapsed();
+                    let t0 = std::time::Instant::now();
                     let partes = dividir(&buf, paso);
                     // Sin llegar al final, la última parte puede estar a medias.
                     let usar = if fin { partes.len() } else { partes.len() - 1 };
@@ -323,6 +329,8 @@ impl<'d> Interprete<'d> {
                         estados.push(prefijo.est.clone());
                         for op in r.iter().flatten() { prefijo.ejecutar(op); }
                     }
+                    tiempos[1] += t0.elapsed();
+                    let t0 = std::time::Instant::now();
                     let validos = estados.len();
                     let volumen = resumenes[..validos].iter().flatten().flat_map(|r| &r.1).map(|tr| tr.fin - tr.cortes[0]).sum::<usize>().max(1);
                     let mut grupos = mapear(validos, hilos, |i| {
@@ -331,10 +339,13 @@ impl<'d> Interprete<'d> {
                         if partes[i].len() <= 2 * paso { it.hilos = 1; }
                         it.lote(partes[i], &resumenes[i].as_ref().unwrap().1, hilos, volumen)
                     });
+                    tiempos[2] += t0.elapsed();
+                    let t0 = std::time::Instant::now();
                     let mut lista = Lista::new(ancho, alto);
                     lista.ordenes.reserve_exact(grupos.iter().map(Vec::len).sum());
                     for g in &mut grupos { lista.ordenes.append(g); }
                     entregar(lista);
+                    tiempos[3] += t0.elapsed();
                     lotes += validos;
                     let usado: usize = partes[..validos].iter().map(|p| p.len()).sum();
                     drop(resumenes);
@@ -348,6 +359,7 @@ impl<'d> Interprete<'d> {
                         buf.pop();
                     }
                 }
+                if traza { eprintln!("en flujo: esperar datos {:?}, dividir y resumir {:?}, interpretar lotes {:?}, entregar {:?}", tiempos[0], tiempos[1], tiempos[2], tiempos[3]); }
                 lotes
             })
         });

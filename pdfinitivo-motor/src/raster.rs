@@ -714,40 +714,67 @@ impl Acumulador {
         let (w, h) = (self.w, self.h);
         out.clear();
         out.resize(w * h, 0.0);
-        let stride = w + 2;
         for y in 0..h {
-            let fila = &self.a[y * stride..y * stride + w];
-            let filb = &self.b[y * stride..y * stride + w];
             let o = &mut out[y * w..(y + 1) * w];
-            // Integración en f64 (véase `b`).
-            let mut s = 0.0f64;
-            let mut r = 0.0f64;
+            self.tramos(regla, y, |x, n, c| {
+                if n == 1 {
+                    o[x] = c;
+                } else if c != 0.0 {
+                    o[x..x + n].fill(c);
+                }
+            });
+        }
+    }
+
+    /// Recorre la cobertura de la fila `y` por tramos: `f(x, n, c)` dice que los `n` píxeles
+    /// desde `x` valen `c`. Entre borde y borde la cobertura no cambia, y esos tramos se
+    /// dan enteros sin sumar píxel a píxel.
+    #[inline]
+    pub fn tramos(&self, regla: Regla, y: usize, mut f: impl FnMut(usize, usize, f32)) {
+        const PASO: usize = 16;
+        let w = self.w;
+        let stride = w + 2;
+        let fila = &self.a[y * stride..y * stride + w];
+        let filb = &self.b[y * stride..y * stride + w];
+        let valor = |s: f64| -> f32 {
             match regla {
-                Regla::NoNula => {
-                    for x in 0..w {
-                        r += filb[x];
-                        s += fila[x] as f64 + r;
-                        o[x] = s.abs().min(1.0) as f32;
-                    }
-                }
-                Regla::Estadistica => {
-                    for x in 0..w {
-                        r += filb[x];
-                        s += fila[x] as f64 + r;
-                        o[x] = (1.0 - (-s.abs()).exp()) as f32;
-                    }
-                }
+                Regla::NoNula => s.abs().min(1.0) as f32,
+                Regla::Estadistica => (1.0 - (-s.abs()).exp()) as f32,
                 Regla::ParImpar => {
-                    for x in 0..w {
-                        r += filb[x];
-                        s += fila[x] as f64 + r;
-                        let mut c = s.abs() % 2.0;
-                        if c > 1.0 {
-                            c = 2.0 - c;
-                        }
-                        o[x] = c as f32;
+                    let mut c = s.abs() % 2.0;
+                    if c > 1.0 {
+                        c = 2.0 - c;
                     }
+                    c as f32
                 }
+            }
+        };
+        let nulo = |x: usize| -> bool {
+            let a = fila[x..x + PASO].iter().fold(0u32, |m, v| m | v.to_bits());
+            let b = filb[x..x + PASO].iter().fold(0u64, |m, v| m | v.to_bits());
+            a == 0 && b == 0
+        };
+        // Integración en f64 (véase `b`).
+        let (mut s, mut r) = (0.0f64, 0.0f64);
+        let mut x = 0;
+        while x < w {
+            // La pendiente que queda tras cerrarse los bordes tumbados es solo redondeo.
+            if r.abs() < 1e-11 && x + PASO <= w && nulo(x) {
+                r = 0.0;
+                let ini = x;
+                x += PASO;
+                while x + PASO <= w && nulo(x) {
+                    x += PASO;
+                }
+                f(ini, x - ini, valor(s));
+                continue;
+            }
+            let fin = (x + PASO).min(w);
+            while x < fin {
+                r += filb[x];
+                s += fila[x] as f64 + r;
+                f(x, 1, valor(s));
+                x += 1;
             }
         }
     }

@@ -71,10 +71,7 @@ impl Huellas {
         if der {
             caja[2] = w as f32;
         }
-        let regla = match crate::contenido::cobertura_partida(&partes) {
-            Cobertura::Area(r) => r,
-            Cobertura::Estadistica => Regla::Estadistica,
-        };
+        let regla = Regla::NoNula;
         // Si hay poco orden espacial, un índice evita recorrer la geometría
         // completa por cada banda. En ambos casos se respeta el orden PDF.
         let indices = if visitas > segmentos.saturating_mul(4) {
@@ -260,6 +257,7 @@ pub(crate) fn transponer(lista: &mut Lista, hilos: usize) {
             formas: n,
             bandas: (0..nf).map(|_| Vec::new()).collect(),
         };
+        let mut barrido = crate::raster::Barrido::default();
         for o in ops.by_ref().take(n) {
             let Orden::Pintar {
                 forma,
@@ -274,9 +272,10 @@ pub(crate) fn transponer(lista: &mut Lista, hilos: usize) {
             let rw = (xf - x) as usize;
             let regla = match cob {
                 Cobertura::Area(r) => r,
-                Cobertura::Estadistica => Regla::Estadistica,
+                Cobertura::Vueltas => Regla::NoNula,
             };
-            if rw == 1 && yf - y == 1 {
+            let vueltas = cob == Cobertura::Vueltas;
+            if rw == 1 && yf - y == 1 && !vueltas {
                 // La pieza cabe en un píxel: su cobertura es su área, la que queda entre cada
                 // borde y el lado derecho del píxel.
                 let (fx, fy) = ((x + 1) as f64, y as f64);
@@ -297,9 +296,13 @@ pub(crate) fn transponer(lista: &mut Lista, hilos: usize) {
                 let hasta = (yf as usize).min((f + 1) * alto);
                 let rh = hasta - y as usize;
                 // Mismos orígenes locales y redondeos que Franja::pintar.
-                acc.preparar(x, y, rw, rh);
-                acc.forma(&forma);
-                acc.cobertura(regla, &mut cobertura);
+                if vueltas {
+                    barrido.cobertura(&forma, None, false, x, y, rw, rh, &mut cobertura);
+                } else {
+                    acc.preparar(x, y, rw, rh);
+                    acc.forma(&forma);
+                    acc.cobertura(regla, &mut cobertura);
+                }
                 let dst = &mut bloque.bandas[f];
                 for j in 0..rh {
                     let ini = (y as usize + j) * w + x as usize;

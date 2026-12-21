@@ -106,8 +106,9 @@ impl Default for Comp {
 pub enum Cobertura {
     /// Área exacta (la normal).
     Area(Regla),
-    /// Muchos subcaminos finos: solapamiento independiente, 1 - Π(1 - cᵢ).
-    Estadistica,
+    /// Muchas piezas finas que se pisan, con la regla no nula: la suma de áreas con signo no
+    /// sabe cuánto se tapan unas a otras, y quien pueda ha de contar vueltas (`raster::Barrido`).
+    Vueltas,
 }
 
 /// Lado de la rejilla de muestras de cada píxel en `Motas`.

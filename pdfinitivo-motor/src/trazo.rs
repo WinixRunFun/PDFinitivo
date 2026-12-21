@@ -231,6 +231,53 @@ impl<'a> Trazador<'a> {
     }
 }
 
+/// Tramos encendidos de un patrón de guiones a lo largo de un periodo: intervalos disjuntos
+/// y ordenados dentro de [0, periodo), medidos desde el principio del camino. `alarga` es lo
+/// que cada guion crece por cada extremo (sus terminaciones). Un patrón con un número impar
+/// de elementos se repite con los papeles cambiados: su periodo es el doble de su suma.
+pub fn encendido(guiones: &[f64], fase: f64, alarga: f64) -> (Vec<(f64, f64)>, f64) {
+    let suma: f64 = guiones.iter().sum();
+    let n = guiones.len();
+    let periodo = if n % 2 == 1 { 2.0 * suma } else { suma };
+    if !(periodo > 0.0) || !periodo.is_finite() || !fase.is_finite() {
+        return (Vec::new(), 0.0);
+    }
+    let mut crudos: Vec<(f64, f64)> = Vec::new();
+    let mut pos = -fase.rem_euclid(periodo);
+    for k in 0..(if n % 2 == 1 { 2 * n } else { n }) {
+        let largo = guiones[k % n];
+        if k % 2 == 0 && (largo > 0.0 || alarga > 0.0) {
+            crudos.push((pos - alarga, pos + largo + alarga));
+        }
+        pos += largo;
+    }
+    // Al periodo: lo que se sale por un lado entra por el otro.
+    let mut dentro: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in crudos {
+        if b - a >= periodo {
+            return (vec![(0.0, periodo)], periodo);
+        }
+        let a0 = a.rem_euclid(periodo);
+        let b0 = a0 + (b - a);
+        if b0 <= periodo {
+            dentro.push((a0, b0));
+        } else {
+            dentro.push((a0, periodo));
+            dentro.push((0.0, b0 - periodo));
+        }
+    }
+    dentro.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut sal: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in dentro {
+        match sal.last_mut() {
+            Some(u) if a <= u.1 => u.1 = u.1.max(b),
+            _ if b > a => sal.push((a, b)),
+            _ => {}
+        }
+    }
+    (sal, periodo)
+}
+
 /// Aplica el patrón de guiones a una polilínea (en espacio de usuario).
 pub fn guionar(pl: &Polilinea, guiones: &[f64], fase: f64, sal: &mut Vec<Polilinea>) {
     let total: f64 = guiones.iter().sum();

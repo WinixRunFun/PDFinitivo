@@ -63,7 +63,19 @@ pub struct Estado {
     pub recursos: Dic,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Véase `Interprete::juntar_guiones`.
+struct GrupoGuiones {
+    /// Índice en la lista de la última orden del grupo.
+    ultima: usize,
+    periodo: f64,
+    ctm: Matriz,
+    estilo: (f64, Cap, Union, f64),
+    camino: Vec<Seg>,
+    /// Orden, tramos encendidos y opacidad de cada trazo.
+    miembros: Vec<(usize, Vec<(f64, f64)>, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Seg {
     M(f64, f64),
     L(f64, f64),
@@ -103,6 +115,8 @@ pub struct Interprete<'d> {
     /// Mosaicos anidados hasta aquí. Se cuentan aparte de los formularios: un mosaico dentro
     /// de otro es lo normal en un patrón recursivo y cada nivel se calcula una sola vez.
     pub prof_pat: u32,
+    /// Trazos de guiones promediados que se acaban de pintar sobre un mismo camino.
+    guiones_previos: Option<GrupoGuiones>,
     /// Hilos de la página cuando se interpreta un lote validado (sin recortes ni grupos):
     /// las piezas que caben en un píxel se apuntan como huellas sin pasar por una forma.
     pub(crate) directo: Option<usize>,
@@ -161,6 +175,7 @@ impl<'d> Interprete<'d> {
             recorte_pend: None,
             prof: 0,
             prof_pat: 0,
+            guiones_previos: None,
             directo: None,
             sobre: 1.0,
             marcas: Vec::new(),
@@ -872,6 +887,8 @@ impl<'d> Interprete<'d> {
         let tol = 0.15 / m.escala_max().max(1e-300);
         let mut estilo = self.est.trazo.clone();
         let mut alfa_extra = 1.0f32;
+        // Guiones promediados: sus tramos encendidos y su periodo.
+        let mut promedio: Option<(Vec<(f64, f64)>, f64)> = None;
         if self.camino.len() >= 32768 && estilo.guiones.is_empty() && self.hilos > 1 {
             // Una M empieza un subcamino independiente. Mantener el orden de
             // los segmentos y aplicar cobertura y alfa una única vez al final.
@@ -908,17 +925,20 @@ impl<'d> Interprete<'d> {
             if total <= 0.0 || estilo.guiones.iter().any(|g| *g < 0.0) {
                 // Patrón inválido: trazo continuo.
             } else if total_disp < 1.0 / 16.0 {
-                // Periodo invisible: trazo continuo con la proporción de tinta como alfa.
-                let tinta: f64 = estilo.guiones.iter().step_by(2).sum();
-                // Las terminaciones de cada guion añaden tinta (redondas/cuadradas): se ignoran
-                // salvo si el guion es de longitud cero, que entonces es todo terminación.
-                alfa_extra = (tinta / total).clamp(0.0, 1.0) as f32;
-                if estilo.cap != Cap::Plana && tinta == 0.0 {
-                    alfa_extra = (estilo.ancho / total).min(1.0) as f32;
-                }
+                // Periodo invisible: trazo continuo con la proporción de tinta como alfa. Las
+                // terminaciones alargan cada guion (la redonda, lo que da su misma área).
+                let alarga = match estilo.cap {
+                    Cap::Plana => 0.0,
+                    Cap::Cuadrada => estilo.ancho / 2.0,
+                    Cap::Redonda => estilo.ancho * std::f64::consts::PI / 8.0,
+                };
+                let (tramos, periodo) = trazo::encendido(&estilo.guiones, estilo.fase, alarga);
+                let tinta: f64 = tramos.iter().map(|t| t.1 - t.0).sum();
+                alfa_extra = if periodo > 0.0 { (tinta / periodo).clamp(0.0, 1.0) as f32 } else { 0.0 };
                 if alfa_extra <= 0.0 {
                     return;
                 }
+                promedio = Some((tramos, periodo));
                 estilo.guiones.clear();
             } else {
                 // Guiones de verdad; si son demasiados, se limita el trabajo.
@@ -944,7 +964,84 @@ impl<'d> Interprete<'d> {
                 tr.polilinea(p);
             }
         }
+        let antes = self.lista.ordenes.len();
         self.pintar_trazo(ap.terminar(), alfa_extra);
+        match promedio {
+            Some((tramos, periodo)) => self.juntar_guiones(antes, tramos, periodo, &estilo),
+            None => self.guiones_previos = None,
+        }
+    }
+
+    /// Dos trazos seguidos sobre el mismo camino, con guiones invisibles del mismo periodo,
+    /// no se tapan al azar: dónde cae cada guion lo dice su fase. Se reparte el periodo entre
+    /// lo que deja ver cada trazo (y el fondo) y se da a cada orden la opacidad que, pintadas
+    /// una sobre otra, deja ese reparto.
+    fn juntar_guiones(&mut self, antes: usize, tramos: Vec<(f64, f64)>, periodo: f64, estilo: &EstiloTrazo) {
+        const MAX_GRUPO: usize = 16;
+        let previo = self.guiones_previos.take();
+        // El trazo ha de haber dejado una sola orden, de color liso y sin mezcla ni máscara.
+        let apta = |o: Option<&Orden>| matches!(o, Some(Orden::Pintar { fuente: Fuente::Color(_), comp, .. }) if comp.modo == Modo::Normal && comp.mascara.is_none());
+        if self.lista.ordenes.len() != antes + 1 || !apta(self.lista.ordenes.last()) {
+            return;
+        }
+        let opacidad = self.est.ca_traz.clamp(0.0, 1.0);
+        let mut g = match previo {
+            Some(g)
+                if g.ultima + 1 == antes
+                    && g.miembros.len() < MAX_GRUPO
+                    && (g.periodo - periodo).abs() <= 1e-9 * periodo
+                    && g.ctm == self.est.ctm
+                    && g.estilo == (estilo.ancho, estilo.cap, estilo.union, estilo.limite_inglete)
+                    && g.camino == self.camino =>
+            {
+                g
+            }
+            _ => GrupoGuiones {
+                ultima: 0,
+                periodo,
+                ctm: self.est.ctm,
+                estilo: (estilo.ancho, estilo.cap, estilo.union, estilo.limite_inglete),
+                camino: self.camino.clone(),
+                miembros: Vec::new(),
+            },
+        };
+        g.ultima = antes;
+        g.miembros.push((antes, tramos, opacidad));
+        if g.miembros.len() > 1 {
+            // Cortes del periodo: entre dos seguidos no cambia qué trazos están encendidos.
+            let mut cortes: Vec<f64> = vec![0.0, g.periodo];
+            for (_, t, _) in &g.miembros {
+                cortes.extend(t.iter().flat_map(|&(a, b)| [a, b]));
+            }
+            cortes.sort_by(f64::total_cmp);
+            let mut pesos = vec![0.0f64; g.miembros.len()];
+            for w in cortes.windows(2) {
+                let (largo, medio) = (w[1] - w[0], (w[0] + w[1]) / 2.0);
+                if !(largo > 0.0) {
+                    continue;
+                }
+                // De arriba abajo: cada trazo encendido se queda con su opacidad de lo que
+                // dejan pasar los de encima.
+                let mut pasa = 1.0f64;
+                for (k, (_, t, op)) in g.miembros.iter().enumerate().rev() {
+                    if t.iter().any(|&(a, b)| medio >= a && medio < b) {
+                        pesos[k] += largo * pasa * *op as f64;
+                        pasa *= 1.0 - *op as f64;
+                    }
+                }
+            }
+            let mut encima = 0.0f64;
+            for (k, (orden, _, _)) in g.miembros.iter().enumerate().rev() {
+                let peso = pesos[k] / g.periodo;
+                let resto = 1.0 - encima;
+                let alfa = if resto > 1e-12 { (peso / resto).clamp(0.0, 1.0) } else { 0.0 };
+                encima += peso;
+                if let Orden::Pintar { comp, .. } = &mut self.lista.ordenes[*orden] {
+                    comp.alfa = alfa as f32;
+                }
+            }
+        }
+        self.guiones_previos = Some(g);
     }
 
     /// Trazo de subcaminos de longitud cero con remate redondo: cada uno pinta un disco del
@@ -1015,9 +1112,7 @@ impl<'d> Interprete<'d> {
         let pint = self.est.traz.clone();
         let ca = self.est.ca_traz;
         self.est.ca_traz = ca * alfa_extra;
-        // Los contornos de un trazo se deciden por subcaminos, igual que en `ejes`.
-        let cob = elegir_por_indice(forma.subcaminos.len(), Regla::NoNula, |i| subcamino(&forma, i));
-        self.pintar_forma(Arc::new(forma), cob, &pint, true);
+        self.pintar_forma(Arc::new(forma), Cobertura::Area(Regla::NoNula), &pint, true);
         self.est.ca_traz = ca;
     }
 
@@ -1541,7 +1636,7 @@ fn orientar(camino: &[Seg]) -> Option<Vec<Seg>> {
 /// Elige la cobertura de un relleno. Lo normal es el área exacta. Un camino de muchos segmentos
 /// cuyas piezas son más finas que un píxel y además se pisan unas a otras dentro de cada píxel
 /// no tiene área exacta que acumular (la suma firmada cuenta dos veces lo que se pisa): ahí
-/// se usa la unión esperada de piezas independientes, 1 − e^(−Σ).
+/// la cobertura sale de contar vueltas en un barrido por sublíneas.
 pub fn elegir_cobertura(f: &Forma, regla: Regla) -> Cobertura {
     elegir_formas(&[f], regla)
 }
@@ -1603,7 +1698,7 @@ fn elegir_formas(formas: &[&Forma], regla: Regla) -> Cobertura {
         encima += e;
     }
     if cubiertos > 0 && unidad * 50 < cubiertos && encima * 20 > cubiertos {
-        Cobertura::Estadistica
+        Cobertura::Vueltas
     } else {
         Cobertura::Area(regla)
     }
@@ -1613,55 +1708,6 @@ fn subcamino(f: &Forma, i: usize) -> &[[f32;4]] {
     let a = f.subcaminos[i] as usize;
     let b = f.subcaminos.get(i+1).map_or(f.segs.len(), |&x| x as usize);
     &f.segs[a..b]
-}
-
-/// Contornos de un trazo repartido en partes: se decide por subcaminos, como en `ejes`.
-pub(crate) fn cobertura_partida(partes: &[Forma]) -> Cobertura {
-    let mut n = 0;
-    let finales: Vec<usize> = partes.iter().map(|f| {
-        n += f.subcaminos.len();
-        n
-    }).collect();
-    elegir_por_indice(n, Regla::NoNula, |i| {
-        let j = finales.partition_point(|&fin| fin <= i);
-        subcamino(&partes[j], i - if j == 0 { 0 } else { finales[j-1] })
-    })
-}
-
-/// Variante por índice para quien no tiene la forma montada (trazos factorizados).
-fn elegir_por_indice<T: AsRef<[[f32;4]]>>(n: usize, regla: Regla, obtener: impl Fn(usize) -> T) -> Cobertura {
-    if regla == Regla::NoNula && n >= 1024 {
-        // Grosor medio de los subcaminos: área de la caja / perímetro aproximado.
-        // Se decide con una muestra para no recorrerlo todo.
-        let paso = (n / 256).max(1);
-        let mut finos = 0;
-        let mut total = 0;
-        let mut i = 0;
-        while i < n {
-            let muestra = obtener(i);
-            let segs = muestra.as_ref();
-            if !segs.is_empty() {
-                // Área firmada y longitud del contorno.
-                let mut area = 0.0f64;
-                let mut largo = 0.0f64;
-                for s in segs {
-                    area += (s[0] as f64) * (s[3] as f64) - (s[2] as f64) * (s[1] as f64);
-                    largo += (((s[2] - s[0]) as f64).powi(2) + ((s[3] - s[1]) as f64).powi(2)).sqrt();
-                }
-                let area = (area * 0.5).abs();
-                // Grosor medio ≈ 2·área / perímetro (exacto para tiras largas).
-                if largo > 0.0 && 2.0 * area / largo < 0.5 {
-                    finos += 1;
-                }
-                total += 1;
-            }
-            i += paso;
-        }
-        if total > 0 && finos * 10 >= total * 9 {
-            return Cobertura::Estadistica;
-        }
-    }
-    Cobertura::Area(regla)
 }
 
 /// Pinta una textura (premultiplicada) con interpolación bilineal.

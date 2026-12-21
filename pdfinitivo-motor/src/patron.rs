@@ -287,7 +287,7 @@ fn directo(it: &mut Interprete, mo: &Mosaico, forma: &Arc<Forma>, cob: Cobertura
     }
     let regla = match cob {
         Cobertura::Area(r) => r,
-        Cobertura::Estadistica => Regla::NoNula,
+        Cobertura::Vueltas => Regla::NoNula,
     };
     let caja_antes = it.est.caja_recorte;
     it.limitar_recorte(forma);

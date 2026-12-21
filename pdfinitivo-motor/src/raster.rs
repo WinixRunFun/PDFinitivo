@@ -13,8 +13,6 @@
 pub enum Regla {
     NoNula,
     ParImpar,
-    /// Solapamiento independiente de muchos subcaminos finos: 1 − e^(−Σcᵢ).
-    Estadistica,
 }
 
 #[derive(Default, Clone)]
@@ -540,7 +538,6 @@ pub fn cobertura_de(s: f64, regla: Regla) -> f32 {
                 c = 2.0 - c;
             }
         }
-        Regla::Estadistica => c = 1.0 - (-c).exp(),
     }
     if c > 1.0 - 1e-5 {
         1.0
@@ -572,7 +569,6 @@ impl Regla {
     pub fn cobertura(self, s: f64) -> f32 {
         match self {
             Regla::NoNula => s.abs().min(1.0) as f32,
-            Regla::Estadistica => (1.0 - (-s.abs()).exp()) as f32,
             Regla::ParImpar => {
                 let mut c = s.abs() % 2.0;
                 if c > 1.0 {
@@ -786,6 +782,118 @@ impl Acumulador {
     }
 }
 
+/// Sublíneas por fila de píxeles del barrido por vueltas.
+pub const SUBLINEAS: usize = 4;
+
+/// Cobertura por número de vueltas, para formas con muchas piezas finas que se pisan: ahí la
+/// suma de áreas con signo no distingue un píxel cubierto dos veces de dos medios píxeles.
+/// Cada fila se corta por `SUBLINEAS` rectas horizontales; en cada una se ordenan los cruces
+/// con los bordes y se mide, exacto en x, lo que queda con vueltas distintas de cero (o
+/// impares). Lo de la izquierda de la región cuenta para las vueltas con que se entra.
+#[derive(Default)]
+pub struct Barrido {
+    cuenta: Vec<u32>,
+    cruces: Vec<(f32, i32)>,
+    orden: Vec<(f32, i32)>,
+}
+
+impl Barrido {
+    /// Cobertura de `forma` (sus segmentos `idx`, o todos) en la región [x0, x0+w) × [y0, y0+h).
+    pub fn cobertura(&mut self, forma: &Forma, idx: Option<&[u32]>, par_impar: bool, x0: i32, y0: i32, w: usize, h: usize, out: &mut Vec<f32>) {
+        out.clear();
+        out.resize(w * h, 0.0);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let (fx, fy, wf) = (x0 as f32, y0 as f32, w as f32);
+        // Segmentos que tocan la región en y, ya en coordenadas locales.
+        let mut locales: Vec<[f32; 4]> = Vec::new();
+        let mut poner = |s: &[f32; 4]| {
+            let (a, b) = if s[1] < s[3] { (s[1], s[3]) } else { (s[3], s[1]) };
+            if b > fy && a < fy + h as f32 && a < b {
+                locales.push([s[0] - fx, s[1] - fy, s[2] - fx, s[3] - fy]);
+            }
+        };
+        match idx {
+            Some(v) => v.iter().for_each(|&i| poner(&forma.segs[i as usize])),
+            None => forma.segs.iter().for_each(&mut poner),
+        }
+        let dentro = |v: i32| if par_impar { v & 1 != 0 } else { v != 0 };
+        let peso = 1.0 / SUBLINEAS as f32;
+        for fila in 0..h {
+            let o = &mut out[fila * w..(fila + 1) * w];
+            for k in 0..SUBLINEAS {
+                let y = fila as f32 + (k as f32 + 0.5) * peso;
+                self.cruces.clear();
+                self.cuenta.clear();
+                self.cuenta.resize(w + 1, 0);
+                let mut entrada = 0i32;
+                for s in &locales {
+                    let (a, b, dir) = if s[1] < s[3] { (s[1], s[3], 1) } else { (s[3], s[1], -1) };
+                    if !(y >= a && y < b) {
+                        continue;
+                    }
+                    let x = s[0] + (y - s[1]) * (s[2] - s[0]) / (s[3] - s[1]);
+                    if !(x > 0.0) {
+                        entrada += dir;
+                    } else if x < wf {
+                        self.cuenta[x as usize] += 1;
+                        self.cruces.push((x, dir));
+                    }
+                }
+                if self.cruces.is_empty() {
+                    if dentro(entrada) {
+                        o.iter_mut().for_each(|v| *v += peso);
+                    }
+                    continue;
+                }
+                // Reparto por columnas (orden por conteo) y, dentro de cada una, por x.
+                let mut ini = 0u32;
+                for c in self.cuenta.iter_mut() {
+                    let n = *c;
+                    *c = ini;
+                    ini += n;
+                }
+                self.orden.clear();
+                self.orden.resize(self.cruces.len(), (0.0, 0));
+                for &(x, d) in &self.cruces {
+                    let c = &mut self.cuenta[x as usize];
+                    self.orden[*c as usize] = (x, d);
+                    *c += 1;
+                }
+                let mut vueltas = entrada;
+                let mut desde = 0usize;
+                for (col, v) in o.iter_mut().enumerate() {
+                    let hasta = self.cuenta[col] as usize;
+                    if hasta == desde {
+                        if dentro(vueltas) {
+                            *v += peso;
+                        }
+                        continue;
+                    }
+                    let tramo = &mut self.orden[desde..hasta];
+                    if tramo.len() > 1 {
+                        tramo.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+                    }
+                    let (mut x, mut largo) = (col as f32, 0.0f32);
+                    for &(xc, d) in tramo.iter() {
+                        if dentro(vueltas) {
+                            largo += xc - x;
+                        }
+                        x = xc;
+                        vueltas += d;
+                    }
+                    if dentro(vueltas) {
+                        largo += (col + 1) as f32 - x;
+                    }
+                    *v += largo * peso;
+                    desde = hasta;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod pruebas {
     use super::*;
@@ -858,13 +966,13 @@ mod pruebas {
         let (mut entera, mut franja) = (Vec::new(), Vec::new());
         ac.preparar(0, 0, n, n);
         ac.forma(&f);
-        ac.cobertura(Regla::Estadistica, &mut entera);
+        ac.cobertura(Regla::NoNula, &mut entera);
         let (mut peor_fila, mut y) = (0.0f32, 0);
         while y < n {
             let h = 31.min(n - y);
             ac.preparar(0, y as i32, n, h);
             ac.forma(&f);
-            ac.cobertura(Regla::Estadistica, &mut franja);
+            ac.cobertura(Regla::NoNula, &mut franja);
             for j in 0..h {
                 let e = &entera[(y + j) * n..(y + j + 1) * n];
                 let d: f32 = e.iter().zip(&franja[j * n..]).map(|(a, b)| (a - b).abs()).sum::<f32>() / n as f32;
@@ -873,5 +981,39 @@ mod pruebas {
             y += h;
         }
         assert!(peor_fila < 1e-3, "{peor_fila}");
+    }
+    #[test]
+    fn el_barrido_cuenta_vueltas_y_no_suma_areas() {
+        // Un cuadrado de medio píxel de lado: su cobertura es 0,25 lo pinte una vez, dos o
+        // diez; en sentido contrario la segunda vez, la regla no nula lo deja en nada y la
+        // par-impar también.
+        let cuadrado = |ap: &mut Aplanador, al_reves: bool| {
+            let p = [(2.25, 2.25), (2.75, 2.25), (2.75, 2.75), (2.25, 2.75)];
+            ap.mover(p[0].0, p[0].1);
+            for k in 1..4 {
+                let q = if al_reves { p[4 - k] } else { p[k] };
+                ap.linea(q.0, q.1);
+            }
+            ap.cerrar();
+        };
+        let (mut b, mut c) = (Barrido::default(), Vec::new());
+        for (veces, vuelta, par, esperado) in [(1, false, false, 0.25), (10, false, false, 0.25), (2, true, false, 0.0), (2, false, true, 0.0), (3, false, true, 0.25)] {
+            let mut ap = Aplanador::new([0.0, 0.0, 8.0, 8.0]);
+            for k in 0..veces {
+                cuadrado(&mut ap, vuelta && k % 2 == 1);
+            }
+            b.cobertura(&ap.terminar(), None, par, 0, 0, 8, 8, &mut c);
+            assert!((c[2 * 8 + 2] - esperado).abs() < 1e-5, "{veces} {vuelta} {par}: {}", c[2 * 8 + 2]);
+            assert!(c.iter().sum::<f32>() - esperado < 1e-5);
+        }
+        // Lo que queda a la izquierda de la región cuenta para las vueltas con que se entra.
+        let mut ap = Aplanador::new([0.0, 0.0, 8.0, 8.0]);
+        ap.mover(1.0, 1.0);
+        ap.linea(7.0, 1.0);
+        ap.linea(7.0, 3.0);
+        ap.linea(1.0, 3.0);
+        ap.cerrar();
+        b.cobertura(&ap.terminar(), None, false, 4, 0, 4, 4, &mut c);
+        assert_eq!(&c[4..8], &[1.0, 1.0, 1.0, 0.0]);
     }
 }

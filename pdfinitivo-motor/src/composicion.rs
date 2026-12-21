@@ -399,7 +399,6 @@ fn cubre(forma: &crate::raster::Forma, c: [i32; 4], regla: Regla) -> bool {
     match regla {
         Regla::NoNula => vueltas != 0,
         Regla::ParImpar => vueltas % 2 != 0,
-        Regla::Estadistica => false,
     }
 }
 
@@ -890,7 +889,7 @@ impl<'r> Franja<'r> {
             self.acc.forma_parcial(forma, None);
             let regla = match cob {
                 Cobertura::Area(r) => *r,
-                Cobertura::Estadistica => Regla::Estadistica,
+                Cobertura::Vueltas => Regla::NoNula,
             };
             let alfa = comp.alfa;
             for yy in 0..rh {
@@ -1278,7 +1277,7 @@ impl<'r> Franja<'r> {
             self.recortes.push(copia);
         }
         let nsegs = sub.map_or(forma.segs.len(), |s| s.len());
-        if funde && regla != Regla::Estadistica && nsegs <= SEGS_FINO && !vacia(&c) && !forma.segs.is_empty() {
+        if funde && nsegs <= SEGS_FINO && !vacia(&c) && !forma.segs.is_empty() {
             self.recortar_fino(forma, sub, regla, c);
             return true;
         }
@@ -1437,14 +1436,21 @@ impl<'r> Franja<'r> {
             }
         }
         let t0 = std::time::Instant::now();
-        self.acc.preparar(c[0], c[1], rw, rh);
-        self.acc.forma_parcial(forma, sub);
+        // Piezas finas que se pisan: la cobertura sale de contar vueltas, no de sumar áreas.
+        let vueltas = cob == Cobertura::Vueltas;
+        if vueltas {
+            let mut barrido = crate::raster::Barrido::default();
+            barrido.cobertura(forma, sub, false, c[0], c[1], rw, rh, &mut self.cob);
+        } else {
+            self.acc.preparar(c[0], c[1], rw, rh);
+            self.acc.forma_parcial(forma, sub);
+        }
         let t1 = t0.elapsed();
         let regla = match cob {
             Cobertura::Area(r) => r,
-            Cobertura::Estadistica => Regla::Estadistica,
+            Cobertura::Vueltas => Regla::NoNula,
         };
-        if let (Fuente::Color(col), Modo::Normal, None) = (fuente, comp.modo, &comp.mascara) {
+        if let (false, Fuente::Color(col), Modo::Normal, None) = (vueltas, fuente, comp.modo, &comp.mascara) {
             // Color liso: la cobertura se recorre por tramos y se pinta según sale, sin
             // guardarla. El interior de la forma es un tramo entero que solo hay que rellenar.
             let (w, y0, alfa) = (self.w, self.y0, comp.alfa);
@@ -1482,7 +1488,9 @@ impl<'r> Franja<'r> {
             }
             return;
         }
-        self.acc.cobertura(regla, &mut self.cob);
+        if !vueltas {
+            self.acc.cobertura(regla, &mut self.cob);
+        }
         if forma.segs.len() > 100_000 && std::env::var_os("PDFINITIVO_PERF").is_some() {
             eprintln!("franja y0={} acumular {:?} total {:?} segs_franja {}", self.y0, t1, t0.elapsed(), sub.map_or(forma.segs.len(), |s| s.len()));
         }

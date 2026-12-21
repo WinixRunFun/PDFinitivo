@@ -161,7 +161,7 @@ impl Contiguas {
         }
         let util = |o: &Orden| -> Option<([f32; 3], Pieza)> {
             match o {
-                Orden::Pintar { forma, fuente: Fuente::Color(c), comp, .. }
+                Orden::Pintar { forma, cob: crate::lista::Cobertura::Area(_), fuente: Fuente::Color(c), comp, .. }
                     if comp.modo == Modo::Normal && comp.mascara.is_none() && !forma.vacia() && forma.segs.len() < 20_000 =>
                 {
                     Some((*c, pieza(&forma.segs, forma.caja)))

@@ -261,24 +261,7 @@ impl Pares {
         if nf > 256 || w.checked_mul(h)? > self.orden.len() * 24 {
             return None;
         }
-        let prog = programas();
-        let cob = elegir_por_indice(self.orden.len() * 8, Regla::NoNula, |i| {
-            let c = self.orden[i / 8];
-            let (x, y) = (&self.x[c.x as usize], &self.y[c.y as usize]);
-            let (a, n) = if i % 8 < 4 {
-                (2 * (i % 8), 2)
-            } else {
-                (8 + 4 * (i % 8 - 4), 4)
-            };
-            prog[c.orden as usize][a..a + n]
-                .iter()
-                .map(|&[u, v, p, q]| [x[u], y[v], x[p], y[q]])
-                .collect::<Vec<_>>()
-        });
-        let regla = match cob {
-            Cobertura::Area(r) => r,
-            Cobertura::Estadistica => Regla::Estadistica,
-        };
+        let regla = Regla::NoNula;
         let intervalos: Vec<_> = self
             .y
             .iter()

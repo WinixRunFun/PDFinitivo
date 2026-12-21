@@ -36,7 +36,7 @@ Lo que tarda en dibujar cada página de la arena a 1000 píxeles, en un Ryzen 7 
 | firmamento | 0,16 s | 38 MB | 0,01 |
 | enigma | 1,76 s | 161 MB | 0,00 |
 | guiones | 0,01 s | 24 MB | 0,32 |
-| ovillo | 0,46 s | 197 MB | 0,61 |
+| ovillo | 1,97 s | 410 MB | 6,40 |
 | cebolla | 0,63 s | 312 MB | 0,31 |
 | helipuerto | 2,03 s | 753 MB | 0,00 |
 

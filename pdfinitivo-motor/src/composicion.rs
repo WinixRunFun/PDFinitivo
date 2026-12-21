@@ -653,6 +653,13 @@ impl<'r> Franja<'r> {
                     debug_assert!(self.recortes.is_empty() && self.capas.len() == 1 && saltando == 0);
                     t.aplicar(self.w, self.y0 as usize, self.h, &mut self.capas[0].px);
                 }
+                Orden::Motas(t) => {
+                    if saltando > 0 {
+                        continue;
+                    }
+                    self.volcar();
+                    self.pintar_motas(t);
+                }
                 Orden::Pintar { forma, cob, fuente, comp } => {
                     if saltando > 0 {
                         continue;
@@ -1184,6 +1191,42 @@ impl<'r> Franja<'r> {
                 let d = &mut capa.px[base + x as usize];
                 let q = 1.0 - k;
                 for j in 0..3 { d[j] = col[j] * k + d[j] * q; }
+                d[3] = k + d[3] * q;
+            }
+        }
+    }
+
+    /// Pinta la unión de motas: la cobertura de cada píxel es la fracción de sus muestras
+    /// que cubre algún disco.
+    fn pintar_motas(&mut self, t: &Motas) {
+        if t.w != self.w || t.alto == 0 || self.y0 as usize % t.alto != 0 {
+            return;
+        }
+        let Some(m) = t.bandas.get(self.y0 as usize / t.alto).filter(|m| m.len() == self.w * self.h) else { return };
+        let c = inter(self.caja_recorte(), self.capas.last().unwrap().caja);
+        if vacia(&c) {
+            return;
+        }
+        let (w, y0, col) = (self.w, self.y0, t.col);
+        let muestras = (MOTAS_LADO * MOTAS_LADO) as f32;
+        let recorte = self.recortes.last();
+        let capa = self.capas.last_mut().unwrap();
+        for y in c[1]..c[3] {
+            let base = (y - y0) as usize * w;
+            for x in c[0] as usize..c[2] as usize {
+                let bits = m[base + x];
+                if bits == 0 {
+                    continue;
+                }
+                let mut k = bits.count_ones() as f32 / muestras;
+                if let Some(r) = recorte {
+                    k *= r.m[base + x];
+                }
+                let d = &mut capa.px[base + x];
+                let q = 1.0 - k;
+                d[0] = col[0] * k + d[0] * q;
+                d[1] = col[1] * k + d[1] * q;
+                d[2] = col[2] * k + d[2] * q;
                 d[3] = k + d[3] * q;
             }
         }

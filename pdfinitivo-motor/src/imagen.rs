@@ -219,11 +219,11 @@ fn decodificar_reducida(it: &Interprete, s: &Arc<Stream>, p: &Params, v: &Ventan
                     alinear_byte: parm(b"EncodedByteAlign").bool().unwrap_or(false),
                 };
                 if columnas >= p.w {
-                    let mut datos = crate::ccitt::decodificar(&dec.datos, &par);
-                    // Las filas que falten, en blanco.
+                    let datos = crate::ccitt::decodificar(&dec.datos, &par);
+                    // Las filas que falten, en blanco, sin reservarlas: su número lo fija el
+                    // diccionario, no los datos.
                     let ancho = columnas.div_ceil(8);
-                    datos.resize(ancho * p.h, if par.negro_es_1 { 0x00 } else { 0xFF });
-                    return Some(reducir_bytes(&datos, p, v, ancho));
+                    return Some(reducir_bytes_con(&datos, p, v, ancho, if par.negro_es_1 { 0 } else { 1 }));
                 }
             }
             _ => {}
@@ -261,13 +261,33 @@ fn muestra(fila: &[u8], i: usize, bpc: u32) -> u32 {
 }
 
 fn reducir_bytes(datos: &[u8], p: &Params, v: &Ventana, fila: usize) -> Reducida {
+    reducir_bytes_con(datos, p, v, fila, 0)
+}
+
+/// Como `reducir_bytes`; las filas que no están en `datos` valen `falta` en todas sus muestras.
+fn reducir_bytes_con(datos: &[u8], p: &Params, v: &Ventana, fila: usize, falta: u32) -> Reducida {
     let n = p.ncomp;
     let maxv = ((1u64 << p.bpc) - 1) as f64;
     let mut suma = vec![0.0f64; v.tw * v.th * n];
     let mut cuenta = vec![0u32; v.tw * v.th];
     for y in v.y0..v.y1 {
-        let ini = y * fila;
+        let ini = y.saturating_mul(fila);
         if ini >= datos.len() {
+            if falta != 0 {
+                // De aquí al final, cada texel recibe filas × columnas muestras iguales.
+                for ty in (y - v.y0) / v.fy..v.th {
+                    let (ya, yb) = ((v.y0 + ty * v.fy).max(y), (v.y0 + (ty + 1) * v.fy).min(v.y1));
+                    for tx in 0..v.tw {
+                        let (xa, xb) = (v.x0 + tx * v.fx, (v.x0 + (tx + 1) * v.fx).min(v.x1));
+                        let m = (yb.saturating_sub(ya) as u64 * xb.saturating_sub(xa) as u64).min(u32::MAX as u64 / 2) as u32;
+                        let t = ty * v.tw + tx;
+                        cuenta[t] = cuenta[t].saturating_add(m);
+                        for k in 0..n {
+                            suma[t * n + k] += m as f64 * falta as f64;
+                        }
+                    }
+                }
+            }
             break;
         }
         let f = &datos[ini..(ini + fila).min(datos.len())];

@@ -133,14 +133,11 @@ impl<'a> Trazador<'a> {
             p.pop();
         }
         if p.len() == 1 {
-            // Subcamino de longitud cero: solo pinta con terminación redonda o cuadrada.
-            match self.e.cap {
-                Cap::Redonda => self.circulo(p[0]),
-                Cap::Cuadrada => {
-                    let (x, y, h) = (p[0].0, p[0].1, self.hw);
-                    self.poligono(&[(x - h, y - h), (x + h, y - h), (x + h, y + h), (x - h, y + h)]);
-                }
-                Cap::Plana => {}
+            // Subcamino de longitud cero: solo pinta con terminación redonda, un disco. Con
+            // la plana o la cuadrada no hay dirección que dar al remate y no se pinta nada
+            // (ISO 32000-1 §8.5.3.2).
+            if self.e.cap == Cap::Redonda {
+                self.circulo(p[0]);
             }
             return;
         }

@@ -597,6 +597,31 @@ impl Acumulador {
         }
     }
 
+    /// De las sumas de área acumuladas: cuántos píxeles tienen algo, cuántos valen 1 justo
+    /// (el interior de una forma sin solapes) y cuántos pasan de 1 (piezas que se pisan).
+    pub fn recuento(&self) -> (u64, u64, u64) {
+        let stride = self.w + 2;
+        let (mut cubiertos, mut unidad, mut encima) = (0, 0, 0);
+        for y in 0..self.h {
+            let (mut s, mut r) = (0.0f64, 0.0f64);
+            for x in 0..self.w {
+                r += self.b[y * stride + x];
+                s += self.a[y * stride + x] as f64 + r;
+                let c = s.abs();
+                if c < 0.01 {
+                    continue;
+                }
+                cubiertos += 1;
+                if (c - 1.0).abs() < 1e-3 {
+                    unidad += 1;
+                } else if c > 1.01 {
+                    encima += 1;
+                }
+            }
+        }
+        (cubiertos, unidad, encima)
+    }
+
     /// Como `forma`, pero solo con los segmentos indicados (si los hay).
     pub fn forma_parcial(&mut self, f: &Forma, sub: Option<&[u32]>) {
         let idx = match sub {

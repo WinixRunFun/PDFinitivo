@@ -170,13 +170,24 @@ impl<'d> Interprete<'d> {
 
     /// Ejecuta un stream de contenido (o varios ya unidos).
     pub fn ejecutar(&mut self, d: &[u8]) {
+        self.ejecutar_tramo(d, usize::MAX);
+    }
+
+    /// Ejecuta `d` y se detiene tras el primer operador que acabe en `parar_en` o más allá.
+    /// Devuelve hasta dónde ha llegado: el final de `d` o el final de ese operador (0 si no
+    /// ha completado ninguno). Sirve para interpretar un contenido que llega a trozos.
+    pub(crate) fn ejecutar_tramo(&mut self, d: &[u8], parar_en: usize) -> usize {
         let mut l = Lexico::new(d, 0);
         let mut ops: Vec<Operando> = Vec::with_capacity(16);
         let n = d.len();
+        let mut hecho = 0;
         loop {
             l.saltar_blancos();
             if l.p >= n {
                 break;
+            }
+            if ops.is_empty() && l.p >= parar_en {
+                return hecho;
             }
             let c = d[l.p];
             match c {
@@ -221,9 +232,11 @@ impl<'d> Interprete<'d> {
                         self.operador(kw, &ops);
                     }
                     ops.clear();
+                    hecho = l.p;
                 }
             }
         }
+        if parar_en == usize::MAX { n } else { hecho }
     }
 
     fn operador(&mut self, kw: &[u8], ops: &[Operando]) {
@@ -743,6 +756,9 @@ impl<'d> Interprete<'d> {
         if esc <= 0.0 || !esc.is_finite() {
             return;
         }
+        if self.motas(esc) {
+            return;
+        }
         let tol = 0.15 / m.escala_max().max(1e-300);
         let mut estilo = self.est.trazo.clone();
         let mut alfa_extra = 1.0f32;
@@ -821,6 +837,67 @@ impl<'d> Interprete<'d> {
         self.pintar_trazo(ap.terminar(), alfa_extra);
     }
 
+    /// Trazo de subcaminos de longitud cero con remate redondo: cada uno pinta un disco del
+    /// diámetro del grosor (ISO 32000-1 §8.5.3.2). Si el disco es menor que un píxel y opaco,
+    /// va a la unión de motas de su color en vez de ser una forma más. `false`: no es el caso.
+    fn motas(&mut self, esc: f64) -> bool {
+        let e = &self.est.trazo;
+        let r = e.ancho * 0.5 * esc;
+        if e.cap != Cap::Redonda || !e.guiones.is_empty() || !(r > 0.0 && r < 0.5)
+            || self.est.modo != Modo::Normal || self.est.mascara.is_some() || self.est.ca_traz < 1.0
+            || self.est.traz.espacio.es_patron() || !self.est.traz.rgb.iter().all(|c| c.is_finite())
+        {
+            return false;
+        }
+        // El disco solo es un disco si la matriz no deforma.
+        let (s1, s2) = self.est.ctm.valores_singulares();
+        if !(s1.is_finite() && s2 > 0.0 && s1 <= s2 * 1.001) {
+            return false;
+        }
+        // Todos los subcaminos, de un solo punto.
+        let mut punto = None;
+        for s in &self.camino {
+            match *s {
+                Seg::M(x, y) => punto = Some((x, y)),
+                Seg::L(x, y) if punto == Some((x, y)) => {}
+                Seg::H if punto.is_some() => {}
+                _ => return false,
+            }
+        }
+        if self.recorte_vacio() {
+            return true;
+        }
+        let col = self.est.traz.rgb;
+        if !matches!(self.lista.ordenes.last(), Some(Orden::Motas(t)) if t.col == col) {
+            let (w, h) = (self.lista.ancho as usize, self.lista.alto as usize);
+            let alto = composicion::altura(h, self.hilos);
+            self.lista.ordenes.push(Orden::Motas(Box::new(Motas::new(col, w, h, alto))));
+        }
+        let Some(Orden::Motas(t)) = self.lista.ordenes.last_mut() else { unreachable!() };
+        let m = self.est.ctm;
+        // Un `m` suelto no pinta: hace falta el segmento (o el cierre) de longitud cero.
+        let mut previo: Option<(f64, f64)> = None;
+        let mut pintado = false;
+        for s in &self.camino {
+            match *s {
+                Seg::M(x, y) => {
+                    previo = Some((x, y));
+                    pintado = false;
+                }
+                _ => {
+                    if let (Some((x, y)), false) = (previo, pintado) {
+                        let (dx, dy) = m.aplicar(x, y);
+                        if dx.is_finite() && dy.is_finite() {
+                            t.poner(dx, dy, r);
+                        }
+                        pintado = true;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn pintar_trazo(&mut self, forma: Forma, alfa_extra: f32) {
         if forma.vacia() {
             return;
@@ -828,7 +905,8 @@ impl<'d> Interprete<'d> {
         let pint = self.est.traz.clone();
         let ca = self.est.ca_traz;
         self.est.ca_traz = ca * alfa_extra;
-        let cob = elegir_cobertura(&forma, Regla::NoNula);
+        // Los contornos de un trazo se deciden por subcaminos, igual que en `ejes`.
+        let cob = elegir_por_indice(forma.subcaminos.len(), Regla::NoNula, |i| subcamino(&forma, i));
         self.pintar_forma(Arc::new(forma), cob, &pint, true);
         self.est.ca_traz = ca;
     }
@@ -1220,9 +1298,75 @@ impl<'d> Interprete<'d> {
     }
 }
 
-/// Elige la cobertura: muchos subcaminos todos finos → modelo estadístico.
+/// Elige la cobertura de un relleno. Lo normal es el área exacta. Un camino de muchos segmentos
+/// cuyas piezas son más finas que un píxel y además se pisan unas a otras dentro de cada píxel
+/// no tiene área exacta que acumular (la suma firmada cuenta dos veces lo que se pisa): ahí
+/// se usa la unión esperada de piezas independientes, 1 − e^(−Σ).
 pub fn elegir_cobertura(f: &Forma, regla: Regla) -> Cobertura {
-    elegir_por_indice(f.subcaminos.len(), regla, |i| subcamino(f, i))
+    elegir_formas(&[f], regla)
+}
+
+/// Segmentos a partir de los cuales merece la pena mirar si un relleno es polvo.
+const POLVO_MIN_SEGS: usize = 4096;
+/// Filas de píxeles que se acumulan para decidirlo.
+const POLVO_FILAS: usize = 8;
+
+fn elegir_formas(formas: &[&Forma], regla: Regla) -> Cobertura {
+    let nsegs: usize = formas.iter().map(|f| f.segs.len()).sum();
+    if regla != Regla::NoNula || nsegs < POLVO_MIN_SEGS {
+        return Cobertura::Area(regla);
+    }
+    // 1. Grosor medio: 2·área / perímetro (exacto para tiras largas), con el área firmada de
+    //    cada subcamino. No depende de cómo se repartan las piezas entre subcaminos.
+    let (mut area, mut largo) = (0.0f64, 0.0f64);
+    let mut caja = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for f in formas {
+        if f.segs.is_empty() {
+            continue;
+        }
+        for k in 0..2 {
+            caja[k] = caja[k].min(f.caja[k]);
+            caja[k + 2] = caja[k + 2].max(f.caja[k + 2]);
+        }
+        for i in 0..f.subcaminos.len().max(1) {
+            let segs = if f.subcaminos.is_empty() { &f.segs[..] } else { subcamino(f, i) };
+            let mut a = 0.0f64;
+            for s in segs {
+                a += (s[0] as f64) * (s[3] as f64) - (s[2] as f64) * (s[1] as f64);
+                largo += (((s[2] - s[0]) as f64).powi(2) + ((s[3] - s[1]) as f64).powi(2)).sqrt();
+            }
+            area += (a * 0.5).abs();
+        }
+    }
+    if !(largo > 0.0) || 2.0 * area / largo >= 0.5 || !caja.iter().all(|v| v.is_finite()) {
+        return Cobertura::Area(regla);
+    }
+    // 2. ¿Se pisan? En unas cuantas filas, la suma de áreas de un relleno sin solapes vale 1
+    //    en el interior y nunca pasa de 1; el polvo casi nunca da 1 justo y pasa a menudo.
+    let (x0, x1) = (caja[0].floor() as i32, caja[2].ceil() as i32);
+    let (y0, y1) = (caja[1].floor() as i32, caja[3].ceil() as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return Cobertura::Area(regla);
+    }
+    let filas = ((y1 - y0) as usize).min(POLVO_FILAS);
+    let mut acc = crate::raster::Acumulador::default();
+    let (mut cubiertos, mut unidad, mut encima) = (0u64, 0u64, 0u64);
+    for k in 0..filas {
+        let y = y0 + ((2 * k + 1) * (y1 - y0) as usize / (2 * filas)) as i32;
+        acc.preparar(x0, y, (x1 - x0) as usize, 1);
+        for f in formas {
+            acc.forma(f);
+        }
+        let (c, u, e) = acc.recuento();
+        cubiertos += c;
+        unidad += u;
+        encima += e;
+    }
+    if cubiertos > 0 && unidad * 50 < cubiertos && encima * 20 > cubiertos {
+        Cobertura::Estadistica
+    } else {
+        Cobertura::Area(regla)
+    }
 }
 
 fn subcamino(f: &Forma, i: usize) -> &[[f32;4]] {
@@ -1231,6 +1375,7 @@ fn subcamino(f: &Forma, i: usize) -> &[[f32;4]] {
     &f.segs[a..b]
 }
 
+/// Contornos de un trazo repartido en partes: se decide por subcaminos, como en `ejes`.
 pub(crate) fn cobertura_partida(partes: &[Forma]) -> Cobertura {
     let mut n = 0;
     let finales: Vec<usize> = partes.iter().map(|f| {
@@ -1243,6 +1388,7 @@ pub(crate) fn cobertura_partida(partes: &[Forma]) -> Cobertura {
     })
 }
 
+/// Variante por índice para quien no tiene la forma montada (trazos factorizados).
 fn elegir_por_indice<T: AsRef<[[f32;4]]>>(n: usize, regla: Regla, obtener: impl Fn(usize) -> T) -> Cobertura {
     if regla == Regla::NoNula && n >= 1024 {
         // Grosor medio de los subcaminos: área de la caja / perímetro aproximado.

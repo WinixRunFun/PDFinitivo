@@ -110,7 +110,61 @@ pub enum Cobertura {
     Estadistica,
 }
 
+/// Lado de la rejilla de muestras de cada píxel en `Motas`.
+pub const MOTAS_LADO: i64 = 4;
+
+/// Unión de discos opacos de un mismo color, cada uno más pequeño que un píxel (los puntos
+/// que deja un trazo de longitud cero con remate redondo). Un disco así no tiene borde que
+/// suavizar, y pintarlos uno sobre otro acumula la tinta de los que se pisan; lo que se ve
+/// es su unión. Se guarda por píxel qué muestras de una rejilla regular cubre algún disco.
+pub struct Motas {
+    pub col: [f32; 3],
+    pub w: usize,
+    pub h: usize,
+    /// Altura de las franjas del compositor: una máscara por franja, vacía si nada la toca.
+    pub alto: usize,
+    pub bandas: Vec<Vec<u16>>,
+}
+
+impl Motas {
+    pub fn new(col: [f32; 3], w: usize, h: usize, alto: usize) -> Motas {
+        Motas { col, w, h, alto, bandas: vec![Vec::new(); h.div_ceil(alto.max(1))] }
+    }
+
+    /// Disco de centro (cx, cy) y radio r, en píxeles.
+    #[inline]
+    pub fn poner(&mut self, cx: f64, cy: f64, r: f64) {
+        let l = MOTAS_LADO as f64;
+        let (w, h) = (self.w as i64 * MOTAS_LADO, self.h as i64 * MOTAS_LADO);
+        // Muestras en (i + ½)/lado.
+        let x0 = (((cx - r) * l - 0.5).ceil() as i64).max(0);
+        let x1 = (((cx + r) * l - 0.5).floor() as i64).min(w - 1);
+        let y0 = (((cy - r) * l - 0.5).ceil() as i64).max(0);
+        let y1 = (((cy + r) * l - 0.5).floor() as i64).min(h - 1);
+        let r2 = r * r;
+        for sy in y0..=y1 {
+            let dy = (sy as f64 + 0.5) / l - cy;
+            let py = (sy / MOTAS_LADO) as usize;
+            for sx in x0..=x1 {
+                let dx = (sx as f64 + 0.5) / l - cx;
+                if dx * dx + dy * dy > r2 {
+                    continue;
+                }
+                let banda = py / self.alto;
+                let b = &mut self.bandas[banda];
+                if b.is_empty() {
+                    b.resize(self.w * self.alto.min(self.h - banda * self.alto), 0);
+                }
+                let i = (py - banda * self.alto) * self.w + (sx / MOTAS_LADO) as usize;
+                b[i] |= 1 << ((sy % MOTAS_LADO) * MOTAS_LADO + sx % MOTAS_LADO);
+            }
+        }
+    }
+}
+
 pub enum Orden {
+    /// Discos diminutos de un color, ya reducidos a su unión.
+    Motas(Box<Motas>),
     /// Pinturas ya rasterizadas, en orden por franja. Solo en la lista raíz.
     Huellas(Box<crate::composicion::Huellas>),
     Pintar { forma: Arc<Forma>, cob: Cobertura, fuente: Fuente, comp: Comp },

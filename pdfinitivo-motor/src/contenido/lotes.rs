@@ -40,7 +40,7 @@ fn dividir(d: &[u8], paso: usize) -> Vec<&[u8]> {
 
 // Para una asignación basta conservar la última. Cambiar de espacio de color
 // sustituye también sus componentes. Las órdenes sc y SC solo cambian estos.
-type Resumen<'a> = [Option<&'a [u8]>; 14];
+type Resumen<'a> = [Option<&'a [u8]>; 15];
 
 /// Cada corte empieza antes de los operandos de m o re. La última entrada
 /// apunta justo antes de S. Se conserva un único pintado para todo el trazo.
@@ -50,7 +50,7 @@ struct Trazo {
 }
 
 fn resumir(d: &[u8], dividir_trazos: bool) -> Option<(Resumen<'_>, Vec<Trazo>)> {
-    let mut r = [None; 14];
+    let mut r = [None; 15];
     let mut trazos = Vec::new();
     let mut cortes = Vec::new();
     let (mut i, mut ini, mut pila) = (0, 0, 0usize);
@@ -125,7 +125,7 @@ fn resumir(d: &[u8], dividir_trazos: bool) -> Option<(Resumen<'_>, Vec<Trazo>)> 
         let instruccion = Some(&d[ini..i]);
         let nom = nombre.take();
         let cantidad = std::mem::take(&mut numeros);
-        if std::mem::take(&mut objeto) && !matches!(op, b"Tj"|b"TJ"|b"'") { return None; }
+        if std::mem::take(&mut objeto) && !matches!(op, b"Tj"|b"TJ"|b"'"|b"d") { return None; }
         ini = i;
         limpio = true;
         if nom.is_some() && !matches!(op, b"Tf"|b"cs"|b"CS") { return None; }
@@ -150,6 +150,7 @@ fn resumir(d: &[u8], dividir_trazos: bool) -> Option<(Resumen<'_>, Vec<Trazo>)> 
             b"w" => 4, b"J" => 5, b"j" => 6, b"M" => 7,
             b"Tf" if nom.is_some() && cantidad == 1 => 8,
             b"Tc" => 9, b"Tw" => 10, b"Tz" => 11, b"TL" => 12, b"Ts" => 13,
+            b"d" if !texto && !camino => 14,
             _ => return None,
         };
         if pila == 0 {
@@ -236,7 +237,7 @@ impl<'d> Interprete<'d> {
                 let (mut roto, mut fin, mut lotes) = (false, false, 0usize);
                 loop {
                     // Juntar lo que haya llegado seguido, hasta tener un grupo o el final.
-                    while !fin && (roto || buf.len() < minimo) {
+                    while !roto && !fin && buf.len() < minimo {
                         let mut g = cola.lock().unwrap();
                         // Antes de esperar, dejar paso a lo que ya cabe.
                         g.tope = procesado + (3 * objetivo.max(minimo)) as u64;
@@ -263,9 +264,45 @@ impl<'d> Interprete<'d> {
                     }
                     if fin { buf.push(b'\n'); }
                     if roto {
+                        // De seguido y en un hilo, pero sin esperar al contenido entero: se
+                        // interpreta lo que va llegando y se suelta. Un operador que queda a
+                        // medias al final de lo recibido espera al trozo siguiente.
+                        const MARGEN: usize = 1 << 20;
                         let mut it = nuevo();
                         it.est = prefijo.est.clone();
-                        it.ejecutar(&buf);
+                        loop {
+                            let hecho = if fin {
+                                it.ejecutar(&buf);
+                                buf.len()
+                            } else {
+                                it.ejecutar_tramo(&buf, buf.len().saturating_sub(MARGEN))
+                            };
+                            buf.drain(..hecho);
+                            let de_previo = hecho.min(pendiente_previo);
+                            pendiente_previo -= de_previo;
+                            procesado += (hecho - de_previo) as u64;
+                            if fin { break; }
+                            let mut g = cola.lock().unwrap();
+                            g.tope = procesado + (3 * objetivo + buf.len()) as u64;
+                            cv.notify_all();
+                            let mut llegados = Vec::new();
+                            loop {
+                                let mut juntado = 0;
+                                while let Some(e) = g.trozos.first_entry() {
+                                    if *e.key() != frontera || juntado >= objetivo { break; }
+                                    juntado += e.get().len();
+                                    let v = e.remove();
+                                    frontera += v.len() as u64;
+                                    llegados.push(v);
+                                }
+                                if !llegados.is_empty() { break; }
+                                if g.fin { fin = true; break; }
+                                g = cv.wait(g).unwrap();
+                            }
+                            drop(g);
+                            for v in llegados { buf.extend_from_slice(&v); }
+                            if fin { buf.push(b'\n'); }
+                        }
                         entregar(it.lista);
                         break;
                     }
@@ -620,6 +657,7 @@ mod pruebas {
             "/DeviceGray cs 1 0 0 sc", "0 1 0 RG 0.3 SC", "/DeviceRGB CS 0 1 0 SC", "2 J 7 J", "1 j 9 j", "8 w w",
             "8 w -3 w", "3 M 0 M", "/F1 18 Tf", "/F1 18 Tf /Nada 9 Tf", "150 Tz", "5 Ts 13 TL 2 Tc 4 Tw",
             "q 0 1 0 rg 9 w Q", "BT /F1 9 Tf 0 0 1 rg ET", "% nota\n0 0 1 rg",
+            "[3 2] 0 d", "[9 4] 2 d [] 0 d", "[4] 1 d 3 w",
         ] {
             assert_eq!(coinciden(&pagina(antes), 150), Some(true), "{antes}");
         }
@@ -628,7 +666,7 @@ mod pruebas {
     #[test]
     fn ante_la_duda_se_rechaza() {
         for antes in [
-            "1 0 0 rg sc", "/F1 Tf", "Tf", "q", "Q", "1 0 0 1 5 5 cm", "0 0 40 40 re W n", "[3 2] 0 d", "/G gs",
+            "1 0 0 rg sc", "/F1 Tf", "Tf", "q", "Q", "1 0 0 1 5 5 cm", "0 0 40 40 re W n", "/G gs",
             "/X Do", "BT", "BT q ET", "1 Tr", "(sin cerrar", "<< /A 1 >>", "BI /W 1 ID x EI", "/Otro cs", "] 0 g",
         ] {
             assert_eq!(coinciden(&pagina(antes), 150), None, "{antes}");

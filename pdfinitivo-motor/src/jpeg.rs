@@ -106,7 +106,8 @@ impl<'a> Bits<'a> {
         if self.n < 16 {
             self.llenar();
         }
-        let (l, s) = h.rapida[(self.acc >> 23) as usize];
+        // Una tabla que el fichero no define está vacía: no hay símbolo.
+        let &(l, s) = h.rapida.get((self.acc >> 23) as usize)?;
         if l > 0 {
             self.acc <<= l;
             self.n -= l as u32;

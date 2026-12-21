@@ -103,6 +103,9 @@ pub struct Interprete<'d> {
     /// Mosaicos anidados hasta aquí. Se cuentan aparte de los formularios: un mosaico dentro
     /// de otro es lo normal en un patrón recursivo y cada nivel se calcula una sola vez.
     pub prof_pat: u32,
+    /// Hilos de la página cuando se interpreta un lote validado (sin recortes ni grupos):
+    /// las piezas que caben en un píxel se apuntan como huellas sin pasar por una forma.
+    pub(crate) directo: Option<usize>,
     /// Píxeles de este lienzo por píxel del dispositivo final (más de 1 dentro de la
     /// textura de un mosaico): lo que aquí mide menos que eso ya no se ve.
     pub sobre: f64,
@@ -158,6 +161,7 @@ impl<'d> Interprete<'d> {
             recorte_pend: None,
             prof: 0,
             prof_pat: 0,
+            directo: None,
             sobre: 1.0,
             marcas: Vec::new(),
             oculto: 0,
@@ -673,6 +677,10 @@ impl<'d> Interprete<'d> {
 
     /// Pinta el camino actual. `rellenar`: regla de relleno; `trazar`: además, trazo.
     fn pintar(&mut self, rellenar: bool, regla: Option<Regla>, trazar: bool) {
+        if rellenar && !trazar && self.recorte_pend.is_none() && self.directo.is_some() && self.punto(regla.unwrap_or(Regla::NoNula)) {
+            self.camino.clear();
+            return;
+        }
         if rellenar && !self.camino.is_empty() {
             let forma = self.forma_relleno();
             if !forma.vacia() {
@@ -690,6 +698,103 @@ impl<'d> Interprete<'d> {
             self.recortar(forma, r);
         }
         self.camino.clear();
+    }
+
+    /// Relleno de un camino de un solo subcamino que cabe entero en un píxel: su cobertura
+    /// es su área (exacta también con curvas), y va directa a las huellas de la lista.
+    /// `false` si no es el caso y hay que pintarlo por el camino general.
+    fn punto(&mut self, regla: Regla) -> bool {
+        const MAX_SEGS: usize = 64;
+        let Some(hilos) = self.directo else { return false };
+        let (Some(&Seg::M(mx, my)), n) = (self.camino.first(), self.camino.len()) else { return false };
+        if !(3..=MAX_SEGS).contains(&n) || self.est.recortes > 0 || self.est.modo != Modo::Normal || self.est.mascara.is_some() || self.est.rell.espacio.es_patron() {
+            return false;
+        }
+        let m = self.est.ctm;
+        let ini = m.aplicar(mx, my);
+        if !(ini.0.is_finite() && ini.1.is_finite()) {
+            return false;
+        }
+        // Todo se mide desde la esquina del píxel: las piezas son mucho menores que sus
+        // coordenadas.
+        let (px, py) = (ini.0.floor(), ini.1.floor());
+        let ini = (ini.0 - px, ini.1 - py);
+        let dentro = |p: (f64, f64)| p.0 >= 0.0 && p.0 <= 1.0 && p.1 >= 0.0 && p.1 <= 1.0;
+        let t = |x: f64, y: f64| {
+            let p = m.aplicar(x, y);
+            (p.0 - px, p.1 - py)
+        };
+        let (mut cur, mut area) = (ini, 0.0f64);
+        let (mut lo, mut hi) = (ini, ini);
+        let mut ver = |p: (f64, f64)| {
+            lo = (lo.0.min(p.0), lo.1.min(p.1));
+            hi = (hi.0.max(p.0), hi.1.max(p.1));
+        };
+        for s in &self.camino[1..] {
+            match *s {
+                Seg::M(..) => return false,
+                Seg::L(x, y) => {
+                    let p = t(x, y);
+                    if !dentro(p) {
+                        return false;
+                    }
+                    ver(p);
+                    area += (cur.0 + p.0) * (p.1 - cur.1) / 2.0;
+                    cur = p;
+                }
+                Seg::C(x1, y1, x2, y2, x3, y3) => {
+                    let (a, b, c) = (t(x1, y1), t(x2, y2), t(x3, y3));
+                    if !(dentro(a) && dentro(b) && dentro(c)) {
+                        return false;
+                    }
+                    ver(a);
+                    ver(b);
+                    ver(c);
+                    // ∫ x dy a lo largo de la cúbica.
+                    let p = cur;
+                    area += (p.0 * (-10.0 * p.1 + 6.0 * a.1 + 3.0 * b.1 + c.1)
+                        + a.0 * (-6.0 * p.1 + 3.0 * b.1 + 3.0 * c.1)
+                        + b.0 * (-3.0 * p.1 - 3.0 * a.1 + 6.0 * c.1)
+                        + c.0 * (-p.1 - 3.0 * a.1 - 6.0 * b.1 + 10.0 * c.1))
+                        / 20.0;
+                    cur = c;
+                }
+                Seg::H => {
+                    area += (cur.0 + ini.0) * (ini.1 - cur.1) / 2.0;
+                    cur = ini;
+                }
+            }
+        }
+        area += (cur.0 + ini.0) * (ini.1 - cur.1) / 2.0;
+        // La caja de la forma tendría que ser justo este píxel, dentro de la página y del
+        // recorte; si no (una pieza sin área, o en el borde), que decida el camino general.
+        let (w, h) = (self.lista.ancho as f64, self.lista.alto as f64);
+        let c = self.est.caja_recorte;
+        let (ax, ay, bx, by) = ((px + lo.0) as f32, (py + lo.1) as f32, (px + hi.0) as f32, (py + hi.1) as f32);
+        if !(bx > ax && by > ay && ax.floor() == px as f32 && ay.floor() == py as f32 && bx.ceil() == px as f32 + 1.0 && by.ceil() == py as f32 + 1.0)
+            || !(px >= 0.0 && py >= 0.0 && px < w && py < h)
+            || !(c[0] <= ax && c[1] <= ay && c[2] >= bx && c[3] >= by)
+        {
+            return false;
+        }
+        let k = regla.cobertura(area) * self.est.ca.clamp(0.0, 1.0);
+        if !(k > 0.0) {
+            return k == 0.0;
+        }
+        let rgb = self.est.rell.rgb;
+        if !rgb.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        if !matches!(self.lista.ordenes.last(), Some(Orden::Huellas(_))) {
+            let Some(nuevas) = composicion::Huellas::nuevas(w as usize, h as usize, hilos) else {
+                self.directo = None;
+                return false;
+            };
+            self.lista.ordenes.push(Orden::Huellas(Box::new(nuevas)));
+        }
+        let Some(Orden::Huellas(hu)) = self.lista.ordenes.last_mut() else { unreachable!() };
+        hu.punto(py as usize, (py as usize * w as usize + px as usize) as u32, [rgb[0] * k, rgb[1] * k, rgb[2] * k, k]);
+        true
     }
 
     pub fn recortar(&mut self, forma: Forma, regla: Regla) {

@@ -443,6 +443,9 @@ impl<'d> Interprete<'d> {
     fn lote(mut self, d: &[u8], plan: &[Trazo], hilos: usize, volumen: usize) -> Vec<Orden> {
         let activar = std::env::var_os("PDFINITIVO_SIN_HUELLAS").is_none();
         let con_ejes = activar && std::env::var_os("PDFINITIVO_SIN_EJES").is_none();
+        if activar && std::env::var_os("PDFINITIVO_SIN_PUNTOS").is_none() {
+            self.directo = Some(hilos);
+        }
         let mut cursor = 0;
         for tr in plan {
             self.ejecutar(&d[cursor..tr.cortes[0]]);
@@ -551,7 +554,9 @@ mod pruebas {
         b.ejecutar(d);
         let (pa, pb) = (renderizar(&a.lista, Some([1.0; 3]), 1), renderizar(&b.lista, Some([1.0; 3]), 1));
         assert!(pb.iter().any(|p| p[0] < 0.9), "la página de prueba no pinta nada");
-        Some(a.lista.ordenes.len() == b.lista.ordenes.len() && pa == pb)
+        // Las órdenes no tienen por qué ser las mismas (por lotes, las piezas de un píxel van
+        // juntas en una sola de huellas); lo que se pinta, sí.
+        Some(pa == pb)
     }
 
     /// Flujo zlib con bloques sin comprimir.

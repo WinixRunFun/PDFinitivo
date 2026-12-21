@@ -149,6 +149,31 @@ impl Huellas {
         self.bandas.iter().map(Vec::len).sum()
     }
 
+    /// Huellas vacías para una página de `w` × `h`, o nada si no caben en sus índices.
+    pub(crate) fn nuevas(w: usize, h: usize, hilos: usize) -> Option<Self> {
+        if w == 0 || h == 0 || w > i32::MAX as usize || h > i32::MAX as usize || w.checked_mul(h).is_none_or(|n| n > u32::MAX as usize) {
+            return None;
+        }
+        let alto = altura(h, hilos);
+        let nf = h.div_ceil(alto);
+        (nf <= 256).then(|| Huellas { alto, formas: 0, bandas: (0..nf).map(|_| Vec::new()).collect() })
+    }
+
+    /// Añade tinta (premultiplicada) al píxel `indice` de la fila `y`. Si la última huella
+    /// de su franja es del mismo píxel, las dos se funden.
+    #[inline]
+    pub(crate) fn punto(&mut self, y: usize, indice: u32, tinta: Px) {
+        self.formas += 1;
+        let dst = &mut self.bandas[y / self.alto];
+        match dst.last_mut() {
+            Some(m) if m.indice == indice => {
+                let q = 1.0 - tinta[3];
+                m.tinta = [tinta[0] + m.tinta[0] * q, tinta[1] + m.tinta[1] * q, tinta[2] + m.tinta[2] * q, tinta[3] + m.tinta[3] * q];
+            }
+            _ => dst.push(Muestra { indice, tinta }),
+        }
+    }
+
     pub(super) fn aplicar(&self, w: usize, y0: usize, h: usize, px: &mut [Px]) {
         let inicio = y0 * w;
         let fin = inicio + h * w;
@@ -251,6 +276,22 @@ pub(crate) fn transponer(lista: &mut Lista, hilos: usize) {
                 Cobertura::Area(r) => r,
                 Cobertura::Estadistica => Regla::Estadistica,
             };
+            if rw == 1 && yf - y == 1 {
+                // La pieza cabe en un píxel: su cobertura es su área, la que queda entre cada
+                // borde y el lado derecho del píxel.
+                let (fx, fy) = ((x + 1) as f64, y as f64);
+                let mut area = 0.0f64;
+                for s in &forma.segs {
+                    let (y0, y1) = ((s[1] as f64 - fy).clamp(0.0, 1.0), (s[3] as f64 - fy).clamp(0.0, 1.0));
+                    let xm = (fx - (s[0] as f64 + s[2] as f64) / 2.0).clamp(0.0, 1.0);
+                    area += xm * (y1 - y0);
+                }
+                let k = regla.cobertura(area) * comp.alfa;
+                if k > 0.0 {
+                    bloque.punto(y as usize, (y as usize * w + x as usize) as u32, [col[0] * k, col[1] * k, col[2] * k, k]);
+                }
+                continue;
+            }
             while y < yf {
                 let f = y as usize / alto;
                 let hasta = (yf as usize).min((f + 1) * alto);

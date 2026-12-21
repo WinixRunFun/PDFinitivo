@@ -566,6 +566,24 @@ pub struct Acumulador {
     pub y0: i32,
 }
 
+impl Regla {
+    /// Cobertura [0, 1] de un píxel a partir del área con signo que acumula.
+    #[inline]
+    pub fn cobertura(self, s: f64) -> f32 {
+        match self {
+            Regla::NoNula => s.abs().min(1.0) as f32,
+            Regla::Estadistica => (1.0 - (-s.abs()).exp()) as f32,
+            Regla::ParImpar => {
+                let mut c = s.abs() % 2.0;
+                if c > 1.0 {
+                    c = 2.0 - c;
+                }
+                c as f32
+            }
+        }
+    }
+}
+
 impl Acumulador {
     /// Prepara una región [x0, x0+w) × [y0, y0+h) a cero.
     pub fn preparar(&mut self, x0: i32, y0: i32, w: usize, h: usize) {
@@ -736,19 +754,7 @@ impl Acumulador {
         let stride = w + 2;
         let fila = &self.a[y * stride..y * stride + w];
         let filb = &self.b[y * stride..y * stride + w];
-        let valor = |s: f64| -> f32 {
-            match regla {
-                Regla::NoNula => s.abs().min(1.0) as f32,
-                Regla::Estadistica => (1.0 - (-s.abs()).exp()) as f32,
-                Regla::ParImpar => {
-                    let mut c = s.abs() % 2.0;
-                    if c > 1.0 {
-                        c = 2.0 - c;
-                    }
-                    c as f32
-                }
-            }
-        };
+        let valor = |s: f64| regla.cobertura(s);
         let nulo = |x: usize| -> bool {
             let a = fila[x..x + PASO].iter().fold(0u32, |m, v| m | v.to_bits());
             let b = filb[x..x + PASO].iter().fold(0u64, |m, v| m | v.to_bits());

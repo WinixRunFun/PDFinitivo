@@ -100,6 +100,9 @@ pub struct Interprete<'d> {
     inicio: (f64, f64),
     recorte_pend: Option<Regla>,
     pub prof: u32,
+    /// Mosaicos anidados hasta aquí. Se cuentan aparte de los formularios: un mosaico dentro
+    /// de otro es lo normal en un patrón recursivo y cada nivel se calcula una sola vez.
+    pub prof_pat: u32,
     /// Píxeles de este lienzo por píxel del dispositivo final (más de 1 dentro de la
     /// textura de un mosaico): lo que aquí mide menos que eso ya no se ve.
     pub sobre: f64,
@@ -154,6 +157,7 @@ impl<'d> Interprete<'d> {
             inicio: (0.0, 0.0),
             recorte_pend: None,
             prof: 0,
+            prof_pat: 0,
             sobre: 1.0,
             marcas: Vec::new(),
             oculto: 0,
@@ -562,7 +566,8 @@ impl<'d> Interprete<'d> {
         let m = self.est.ctm;
         let mut ap = Aplanador::new(self.lienzo);
         let t = |x: f64, y: f64| m.aplicar(x, y);
-        for s in &self.camino {
+        let orientado = orientar(&self.camino);
+        for s in orientado.as_deref().unwrap_or(&self.camino) {
             match *s {
                 Seg::M(x, y) => {
                     let (a, b) = t(x, y);
@@ -1004,6 +1009,7 @@ impl<'d> Interprete<'d> {
         // Se dibuja el grupo en una lista aparte, con el mismo lienzo y la CTM actual.
         let mut sub = Interprete::new(self.doc, self.caches, self.lista.ancho, self.lista.alto, m, self.est.recursos.clone());
         sub.prof = self.prof + 1;
+        sub.prof_pat = self.prof_pat;
         sub.lienzo = self.lienzo;
         sub.formulario(&gs, true);
         let mm = Arc::new(Mascara { lista: sub.lista, luminosidad, fondo, transferencia });
@@ -1205,6 +1211,7 @@ impl<'d> Interprete<'d> {
                 let t = Matriz::new(esc, 0.0, 0.0, -esc, -bbox[0] * esc, bbox[3] * esc);
                 let mut sub = Interprete::new(self.doc, self.caches, tw as u32, th as u32, t, recursos.clone());
                 sub.prof = self.prof + 1;
+        sub.prof_pat = self.prof_pat;
                 sub.est.rell = self.est.rell.clone();
                 sub.est.traz = self.est.traz.clone();
                 sub.est.trazo = self.est.trazo.clone();
@@ -1296,6 +1303,134 @@ impl<'d> Interprete<'d> {
         let s = Arc::new(Stream { dic, datos: Datos::Propios(datos), origen: None });
         crate::imagen::dibujar_en_linea(self, &s);
     }
+}
+
+/// Subcaminos de un relleno con el sentido de giro puesto de acuerdo. La cobertura se
+/// acumula como área firmada: dos piezas que se tocan sin pisarse, recorridas en sentidos
+/// contrarios, se restan en los píxeles del borde común y dejan una costura clara. El sentido
+/// de un grupo de subcaminos que no pisa a ningún otro se puede invertir entero sin cambiar el
+/// relleno (ni con la regla no nula ni con la par-impar), así que cada grupo se deja con su
+/// pieza mayor en positivo. `None`: no hace falta tocar nada.
+fn orientar(camino: &[Seg]) -> Option<Vec<Seg>> {
+    const MAX_SUB: usize = 256;
+    struct Sub {
+        ini: usize,
+        fin: usize,
+        caja: [f64; 4],
+        area: f64,
+    }
+    let mut subs: Vec<Sub> = Vec::new();
+    let mut tras_cierre = false;
+    for (i, s) in camino.iter().enumerate() {
+        match *s {
+            Seg::M(x, y) => {
+                if subs.len() == MAX_SUB {
+                    return None;
+                }
+                subs.push(Sub { ini: i, fin: i + 1, caja: [x, y, x, y], area: 0.0 });
+                tras_cierre = false;
+                continue;
+            }
+            // Un segmento tras `h` sin `m` empieza otro subcamino implícito: no se toca.
+            _ if tras_cierre => return None,
+            _ => {}
+        }
+        let u = subs.last_mut()?;
+        u.fin = i + 1;
+        let mut punto = |x: f64, y: f64| {
+            u.caja = [u.caja[0].min(x), u.caja[1].min(y), u.caja[2].max(x), u.caja[3].max(y)];
+        };
+        match *s {
+            Seg::L(x, y) => punto(x, y),
+            Seg::C(x1, y1, x2, y2, x3, y3) => {
+                punto(x1, y1);
+                punto(x2, y2);
+                punto(x3, y3);
+            }
+            Seg::H => tras_cierre = true,
+            Seg::M(..) => {}
+        }
+    }
+    if subs.len() < 2 {
+        return None;
+    }
+    // Área firmada del polígono de vértices (con los puntos de control).
+    for u in &mut subs {
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(u.fin - u.ini);
+        for s in &camino[u.ini..u.fin] {
+            match *s {
+                Seg::M(x, y) | Seg::L(x, y) => pts.push((x, y)),
+                Seg::C(x1, y1, x2, y2, x3, y3) => pts.extend([(x1, y1), (x2, y2), (x3, y3)]),
+                Seg::H => {}
+            }
+        }
+        let n = pts.len();
+        u.area = (0..n).map(|i| pts[i].0 * pts[(i + 1) % n].1 - pts[(i + 1) % n].0 * pts[i].1).sum::<f64>() * 0.5;
+    }
+    if !(subs.iter().any(|u| u.area > 0.0) && subs.iter().any(|u| u.area < 0.0)) || subs.iter().any(|u| !u.area.is_finite()) {
+        return None;
+    }
+    // Grupos: subcaminos cuyas cajas se pisan (tocarse por un borde no es pisarse).
+    let n = subs.len();
+    let mut grupo: Vec<usize> = (0..n).collect();
+    fn raiz(g: &mut [usize], mut i: usize) -> usize {
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
+        }
+        i
+    }
+    for i in 0..n {
+        for j in i + 1..n {
+            let (a, b) = (subs[i].caja, subs[j].caja);
+            let eps = 1e-9 * (a[2] - a[0]).abs().max((a[3] - a[1]).abs()).max((b[2] - b[0]).abs()).max((b[3] - b[1]).abs());
+            if a[0].max(b[0]) + eps < a[2].min(b[2]) && a[1].max(b[1]) + eps < a[3].min(b[3]) {
+                let (ri, rj) = (raiz(&mut grupo, i), raiz(&mut grupo, j));
+                grupo[ri] = rj;
+            }
+        }
+    }
+    // De cada grupo, su pieza mayor decide.
+    let mut mayor: Vec<f64> = vec![0.0; n];
+    for i in 0..n {
+        let r = raiz(&mut grupo, i);
+        if subs[i].area.abs() > mayor[r].abs() {
+            mayor[r] = subs[i].area;
+        }
+    }
+    if !mayor.iter().any(|a| *a < 0.0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(camino.len());
+    out.extend_from_slice(&camino[..subs[0].ini]);
+    for i in 0..n {
+        let u = &subs[i];
+        let tramo = &camino[u.ini..u.fin];
+        if mayor[raiz(&mut grupo, i)] >= 0.0 {
+            out.extend_from_slice(tramo);
+            continue;
+        }
+        // El mismo contorno recorrido al revés.
+        let cerrado = matches!(tramo.last(), Some(Seg::H));
+        let cuerpo = if cerrado { &tramo[..tramo.len() - 1] } else { tramo };
+        let extremo = |s: &Seg| match *s {
+            Seg::M(x, y) | Seg::L(x, y) | Seg::C(_, _, _, _, x, y) => (x, y),
+            Seg::H => (0.0, 0.0),
+        };
+        let (x, y) = extremo(cuerpo.last().unwrap());
+        out.push(Seg::M(x, y));
+        for k in (1..cuerpo.len()).rev() {
+            let (px, py) = extremo(&cuerpo[k - 1]);
+            match cuerpo[k] {
+                Seg::C(x1, y1, x2, y2, _, _) => out.push(Seg::C(x2, y2, x1, y1, px, py)),
+                _ => out.push(Seg::L(px, py)),
+            }
+        }
+        if cerrado {
+            out.push(Seg::H);
+        }
+    }
+    Some(out)
 }
 
 /// Elige la cobertura de un relleno. Lo normal es el área exacta. Un camino de muchos segmentos

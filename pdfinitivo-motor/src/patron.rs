@@ -22,6 +22,8 @@ fn medias() -> &'static Mutex<HashMap<(usize, [u32; 3]), [f32; 4]>> {
 }
 
 /// Máximo de celdas para dibujarlas una a una.
+/// Máximo de mosaicos anidados. Un patrón que se contiene a sí mismo se corta aquí.
+const MAX_ANIDADOS: u32 = 192;
 const MAX_DIRECTAS: f64 = 16.0;
 /// Máximo de celdas (contadas sobre la caja visible) para el modo directo.
 const MAX_CELDAS_DIRECTAS: f64 = 36.0;
@@ -30,6 +32,9 @@ const MAX_CELDAS_DIRECTAS: f64 = 36.0;
 const UMBRAL_MEDIA: f64 = 1.0 / 0.6;
 /// Muestras por lado de píxel al leer la textura (y su resolución relativa al dispositivo).
 const SM: usize = 4;
+/// Sobremuestreo máximo de la textura de una celda pequeña, y el lado hasta el que se aplica.
+const SM_FINO: f64 = 16.0;
+const TEX_FINA: f64 = 256.0;
 
 struct Mosaico {
     s: Arc<Stream>,
@@ -114,12 +119,23 @@ fn mosaico(it: &mut Interprete, mo: &Mosaico, forma: &Arc<Forma>, cob: Cobertura
         return None;
     }
     // Textura de un periodo, alineada con el espacio del patrón.
-    // Sobremuestreo SM, salvo que la textura pase de 2048 de lado.
-    let sobre = (SM as f64).min(2048.0 / lx.max(ly)).max(1.0);
-    let k_x = ((lx * sobre).log2() * 4.0).ceil() as i32;
-    let k_y = ((ly * sobre).log2() * 4.0).ceil() as i32;
-    let tw = 2f64.powf(k_x as f64 / 4.0).ceil().clamp(1.0, 4096.0) as usize;
-    let th = 2f64.powf(k_y as f64 / 4.0).ceil().clamp(1.0, 4096.0) as usize;
+    // Sobremuestreo SM, salvo que la textura pase de 2048 de lado. Una celda de pocos píxeles
+    // se dibuja más fina (hasta SM_FINO, mientras la textura no pase de TEX_FINA de lado): sus
+    // bordes caen en cualquier sitio del píxel y con SM texeles por píxel salen emborronados.
+    let l = lx.max(ly);
+    let sobre = (TEX_FINA / l).clamp(SM as f64, SM_FINO).min(2048.0 / l).max(1.0);
+    // El tamaño se redondea a escalones (para reutilizar texturas entre escalas parecidas),
+    // salvo cuando la celda mide un número entero de texeles: entonces se usa ese, y las
+    // muestras de cada píxel caen en el centro de sus texeles en vez de entre dos.
+    let lado = |l: f64| -> (i32, usize) {
+        let exacto = (l * sobre).round();
+        if (l * sobre - exacto).abs() <= 1e-7 * exacto && (1.0..=4096.0).contains(&exacto) {
+            return (-(exacto as i32), exacto as usize);
+        }
+        let k = ((l * sobre).log2() * 4.0).ceil() as i32;
+        (k, 2f64.powf(k as f64 / 4.0).ceil().clamp(1.0, 4096.0) as usize)
+    };
+    let ((k_x, tw), (k_y, th)) = (lado(lx), lado(ly));
     let clave_extra = [mo.rgb[0].to_bits(), mo.rgb[1].to_bits(), mo.rgb[2].to_bits(), 0x5041_5400, k_y as u32, 0, 0];
     let clave = (Arc::as_ptr(&mo.s) as usize, k_x, clave_extra);
     let existente = it.caches.texturas.lock().unwrap().get(&clave).cloned();
@@ -148,9 +164,23 @@ fn a_textura(mo: &Mosaico, tw: usize, th: usize) -> Matriz {
 
 /// Dibuja un periodo del mosaico en una textura tw×th (RGBA premultiplicado).
 fn periodo(it: &Interprete, mo: &Mosaico, tw: usize, th: usize) -> Textura {
+    // Cada mosaico anidado es una llamada dentro de otra. Cada pocos niveles se sigue en un
+    // hilo nuevo, con su pila: el tope lo pone `MAX_ANIDADOS`, no la pila del proceso.
+    if it.prof_pat > 0 && it.prof_pat % 8 == 0 {
+        let hecho = std::thread::scope(|s| {
+            let h = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(s, || periodo_aqui(it, mo, tw, th)).ok()?;
+            h.join().ok()
+        });
+        return hecho.unwrap_or_else(|| Textura { w: tw, h: th, px: vec![[0.0; 4]; tw * th] });
+    }
+    periodo_aqui(it, mo, tw, th)
+}
+
+fn periodo_aqui(it: &Interprete, mo: &Mosaico, tw: usize, th: usize) -> Textura {
     let t = a_textura(mo, tw, th);
     let mut sub = Interprete::new(it.doc, it.caches, tw as u32, th as u32, t, mo.recursos.clone());
-    sub.prof = it.prof + 1;
+    sub.prof = it.prof;
+    sub.prof_pat = it.prof_pat + 1;
     sub.hilos = 1;
     let m = &mo.m;
     let lado = (m.a * mo.xs).hypot(m.b * mo.xs).max((m.c * mo.ys).hypot(m.d * mo.ys));
@@ -161,7 +191,7 @@ fn periodo(it: &Interprete, mo: &Mosaico, tw: usize, th: usize) -> Textura {
     let i1 = ((px0 + mo.xs - mo.bbox[0]) / mo.xs).ceil() as i64;
     let j0 = ((py0 - mo.bbox[3]) / mo.ys).floor() as i64;
     let j1 = ((py0 + mo.ys - mo.bbox[1]) / mo.ys).ceil() as i64;
-    if (i1 - i0 + 1) * (j1 - j0 + 1) <= 64 && sub.prof < 40 {
+    if (i1 - i0 + 1) * (j1 - j0 + 1) <= 64 && sub.prof_pat < MAX_ANIDADOS {
         let datos = it.doc.decodificar(&mo.s).datos;
         for j in j0..=j1 {
             for i in i0..=i1 {
@@ -214,9 +244,9 @@ fn celda_dentro(it: &mut Interprete, mo: &Mosaico, ctm: &Matriz, datos: &[u8]) {
         return;
     }
     let nivel = it.nivel();
-    it.prof += 1;
+    it.prof_pat += 1;
     it.ejecutar(datos);
-    it.prof -= 1;
+    it.prof_pat -= 1;
     it.cerrar_hasta(nivel);
     for _ in 0..it.est.recortes {
         it.lista.ordenes.push(Orden::FinRecorte);
@@ -230,7 +260,7 @@ fn celda_dentro(it: &mut Interprete, mo: &Mosaico, ctm: &Matriz, datos: &[u8]) {
 
 /// Pocas celdas: se dibujan en su sitio, recortadas a la forma, dentro de un grupo si hace falta.
 fn directo(it: &mut Interprete, mo: &Mosaico, forma: &Arc<Forma>, cob: Cobertura, comp: &Comp) -> bool {
-    if it.prof > 40 {
+    if it.prof_pat >= MAX_ANIDADOS {
         return true;
     }
     let inv = match mo.m.inversa() {

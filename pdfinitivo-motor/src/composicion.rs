@@ -603,9 +603,16 @@ struct Trastos {
 }
 
 static TRASTOS: std::sync::Mutex<Vec<Trastos>> = std::sync::Mutex::new(Vec::new());
-/// Juegos de trastos que se guardan, y capas y máscaras por juego.
-const MAX_TRASTOS: usize = 64;
+/// Capas y máscaras que guarda cada juego de trastos.
 const MAX_LIBRES: usize = 4;
+/// Un búfer mayor que esto (en elementos) no se guarda: lo que se reserva no debe pesar
+/// más que lo que ahorra.
+const MAX_GUARDADO: usize = 4 << 20;
+
+/// Juegos de trastos (y fondos) que se guardan: los que pueden estar en uso a la vez.
+fn max_trastos() -> usize {
+    crate::hilos::num_hilos() * 2
+}
 
 /// Búferes de franja en coma flotante (la capa de fondo) que ya se han convertido a 8 bits.
 static FONDOS: std::sync::Mutex<Vec<Vec<Px>>> = std::sync::Mutex::new(Vec::new());
@@ -618,8 +625,11 @@ fn coger_fondo(n: usize, ini: Px) -> Vec<Px> {
 }
 
 fn dejar_fondo(v: Vec<Px>) {
+    if v.capacity() > MAX_GUARDADO {
+        return;
+    }
     let mut f = FONDOS.lock().unwrap_or_else(|e| e.into_inner());
-    if f.len() < MAX_TRASTOS {
+    if f.len() < max_trastos() {
         f.push(v);
     }
 }
@@ -640,8 +650,13 @@ impl<'r> Franja<'r> {
         for r in self.recortes.drain(..) {
             self.m_libres.push(r.m);
         }
+        self.libres.retain(|v| v.capacity() <= MAX_GUARDADO);
+        self.m_libres.retain(|v| v.capacity() <= MAX_GUARDADO);
         self.libres.truncate(MAX_LIBRES);
         self.m_libres.truncate(MAX_LIBRES);
+        if self.cob.capacity() > MAX_GUARDADO || self.acc.a.capacity() > MAX_GUARDADO {
+            return;
+        }
         let t = Trastos {
             libres: take(&mut self.libres),
             m_libres: take(&mut self.m_libres),
@@ -651,7 +666,7 @@ impl<'r> Franja<'r> {
             fila_src: take(&mut self.fila_src),
         };
         let mut g = TRASTOS.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() < MAX_TRASTOS {
+        if g.len() < max_trastos() {
             g.push(t);
         }
     }

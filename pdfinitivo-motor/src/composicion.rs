@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 pub type Px = [f32; 4];
 
+pub mod contiguas;
 mod huellas;
 pub use huellas::Huellas;
 pub(crate) use huellas::transponer;
@@ -711,7 +712,11 @@ impl<'r> Franja<'r> {
         self.capas.push(Capa { px: base, caja, fondo: None });
         // Recortes que caen enteros fuera de la franja: se cuentan para saber cuándo saltar.
         let mut saltando = 0usize;
-        for i in 0..indices.map_or(lista.ordenes.len(), |v| v.len()) {
+        let total = indices.map_or(lista.ordenes.len(), |v| v.len());
+        let mut sig = 0;
+        while sig < total {
+            let i = sig;
+            sig += 1;
             let io = indices.map_or(i, |v| v[i]);
             let o = &lista.ordenes[io];
             let sub = match self.reparto {
@@ -733,6 +738,28 @@ impl<'r> Franja<'r> {
                 }
                 Orden::Pintar { forma, cob, fuente, comp } => {
                     if saltando > 0 {
+                        continue;
+                    }
+                    let corrida = if indices.is_none() && lista.ordenes.len() <= contiguas::MAX_ORDENES {
+                        lista.contiguas.get_or_init(|| contiguas::Contiguas::de(lista)).en(i)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = corrida {
+                        for g in &c.grupos {
+                            if let [una] = g.as_slice() {
+                                if let Orden::Pintar { forma, cob, fuente, comp } = &lista.ordenes[*una as usize] {
+                                    if !self.pintar_fino(forma, None, *cob, fuente, comp) {
+                                        self.volcar();
+                                        self.pintar(forma, None, *cob, fuente, comp);
+                                    }
+                                }
+                            } else {
+                                self.volcar();
+                                self.pintar_contiguas(lista, g);
+                            }
+                        }
+                        sig = i + c.n;
                         continue;
                     }
                     if !self.pintar_fino(forma, sub, *cob, fuente, comp) {
@@ -812,6 +839,74 @@ impl<'r> Franja<'r> {
         }
         self.recortes.clear();
         self.capas.pop().unwrap().px
+    }
+
+    /// Pinta de una vez las órdenes `grupo`, piezas contiguas del mismo color (véase
+    /// `contiguas`): suma sus coberturas, cada una con su opacidad, y compone el total.
+    fn pintar_contiguas(&mut self, lista: &Lista, grupo: &[u32]) {
+        let capa_caja = self.capas.last().unwrap().caja;
+        let limite = inter(self.caja_recorte(), capa_caja);
+        let mut union = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        let mut color = [0.0f32; 3];
+        for &k in grupo {
+            if let Orden::Pintar { forma, fuente: Fuente::Color(c), .. } = &lista.ordenes[k as usize] {
+                let c2 = inter(caja_entera(forma.caja), limite);
+                color = *c;
+                if !vacia(&c2) {
+                    union = [union[0].min(c2[0]), union[1].min(c2[1]), union[2].max(c2[2]), union[3].max(c2[3])];
+                }
+            }
+        }
+        if union[0] >= union[2] || union[1] >= union[3] {
+            return;
+        }
+        let (uw, uh) = ((union[2] - union[0]) as usize, (union[3] - union[1]) as usize);
+        let mut suma = std::mem::take(&mut self.cob);
+        suma.clear();
+        suma.resize(uw * uh, 0.0);
+        for &k in grupo {
+            let Orden::Pintar { forma, cob, comp, .. } = &lista.ordenes[k as usize] else { continue };
+            let c = inter(caja_entera(forma.caja), union);
+            if vacia(&c) {
+                continue;
+            }
+            let (rw, rh) = ((c[2] - c[0]) as usize, (c[3] - c[1]) as usize);
+            self.acc.preparar(c[0], c[1], rw, rh);
+            self.acc.forma_parcial(forma, None);
+            let regla = match cob {
+                Cobertura::Area(r) => *r,
+                Cobertura::Estadistica => Regla::Estadistica,
+            };
+            let alfa = comp.alfa;
+            for yy in 0..rh {
+                let base = ((c[1] - union[1]) as usize + yy) * uw + (c[0] - union[0]) as usize;
+                let fila = &mut suma[base..base + rw];
+                self.acc.tramos(regla, yy, |x, m, v| {
+                    let v = v * alfa;
+                    if v > 0.0 {
+                        for d in &mut fila[x..x + m] {
+                            *d += v;
+                        }
+                    }
+                });
+            }
+        }
+        let (w, y0) = (self.w, self.y0);
+        let recorte = self.recortes.last();
+        let capa = self.capas.last_mut().unwrap();
+        for yy in 0..uh {
+            let base = ((union[1] - y0) as usize + yy) * w + union[0] as usize;
+            let fila = &mut capa.px[base..base + uw];
+            let m = recorte.map(|r| &r.m[base..base + uw]);
+            for (x, (d, &v)) in fila.iter_mut().zip(&suma[yy * uw..(yy + 1) * uw]).enumerate() {
+                let k = v.min(1.0) * m.map_or(1.0, |m| m[x]);
+                if k > 0.0 {
+                    let q = 1.0 - k;
+                    *d = [color[0] * k + d[0] * q, color[1] * k + d[1] * q, color[2] * k + d[2] * q, k + d[3] * q];
+                }
+            }
+        }
+        self.cob = suma;
     }
 
     /// Escribe el color pendiente: la capa vuelve a valer lo que dicen sus píxeles.

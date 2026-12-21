@@ -183,11 +183,13 @@ pub struct Lista {
     pub ordenes: Vec<Orden>,
     pub ancho: u32,
     pub alto: u32,
+    /// Corridas de pinturas contiguas, calculadas la primera vez que una franja las pide.
+    pub contiguas: std::sync::OnceLock<crate::composicion::contiguas::Contiguas>,
 }
 
 impl Lista {
     pub fn new(ancho: u32, alto: u32) -> Lista {
-        Lista { ordenes: Vec::new(), ancho, alto }
+        Lista { ordenes: Vec::new(), ancho, alto, contiguas: Default::default() }
     }
 }
 
